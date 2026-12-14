@@ -480,7 +480,8 @@ function pendingEstimates(baseUrl: string): RememberedJob[] {
 
 export function cancelPendingEstimate(baseUrl: string, reference?: string): { id: string | null; cancelled: boolean } {
   const wanted = reference?.trim();
-  const remembered = wanted ? recallEstimate(baseUrl, wanted, `estimate ${wanted}`) : (pendingEstimates(baseUrl)[0] ?? null);
+  // Matched without validating the entry, so that an entry with corrupt fields (such as its stored guidance) can still be cleared.
+  const remembered = wanted ? matchEstimate(baseUrl, wanted, `estimate ${wanted}`) : (pendingEstimates(baseUrl)[0] ?? null);
   if (wanted && !remembered) throw new ToolError("unknown_id", `No estimate created on this computer starts with ${wanted}.`);
   if (!remembered || remembered.state !== "pending") return { id: remembered?.id ?? null, cancelled: false };
   closeEstimate(baseUrl, remembered.id, "cancelled");
@@ -491,9 +492,10 @@ export function cancelPendingEstimate(baseUrl: string, reference?: string): { id
 }
 
 export function storedGuidance(remembered: RememberedJob, reference: string, cancel: string): string | undefined {
-  const { guidance } = remembered;
+  const { guidance, guidanceFile } = remembered;
   try {
-    if (guidance === undefined || typeof guidance === "string") return validateGuidance(guidance);
+    const fileValid = guidanceFile === undefined || typeof guidanceFile === "string";
+    if (fileValid && (guidance === undefined || typeof guidance === "string")) return validateGuidance(guidance);
   } catch {}
   throw invalid(`the guidance stored with pending estimate ${reference} on this computer is not valid, clear the estimate: ${cancel}`);
 }
@@ -523,14 +525,18 @@ export async function findPendingEstimate(client: ServiceClient, except?: string
   return null;
 }
 
-export function recallEstimate(baseUrl: string, reference: string, named = `--estimate ${reference}`): RememberedJob | null {
+function matchEstimate(baseUrl: string, reference: string, named: string): RememberedJob | null {
   const wanted = bareJobId(reference, ESTIMATE_ID_PREFIX);
   if (!wanted) return null;
   const matches = rememberedEstimates(baseUrl).filter((entry) => bareJobId(entry.id, ESTIMATE_ID_PREFIX).startsWith(wanted));
   if (matches.length > 1) {
     throw new ToolError("invalid_argument", `${named} matches ${matches.length} estimates created on this computer, give more of the id`);
   }
-  const match = matches[0];
+  return matches[0] ?? null;
+}
+
+export function recallEstimate(baseUrl: string, reference: string, named = `--estimate ${reference}`): RememberedJob | null {
+  const match = matchEstimate(baseUrl, reference, named);
   if (
     !match || typeof match.repository !== "string" || !match.repository ||
     typeof match.commitSha !== "string" || !isObjectId(match.commitSha) ||

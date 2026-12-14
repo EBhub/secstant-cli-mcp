@@ -11,7 +11,7 @@ import { CommandInput } from "../src/kernel/framework";
 import { HttpTransport } from "../src/kernel/http";
 import { ServiceClient } from "../src/service/api";
 import { ServiceContext } from "../src/service/context";
-import { MAX_GUIDANCE_BYTES, buildJobRequest, cancelPendingEstimate, markEstimateUsed, rememberEstimate, validateGuidance, type ResolvedJob } from "../src/service/jobs";
+import { MAX_GUIDANCE_BYTES, buildJobRequest, cancelPendingEstimate, markEstimateUsed, rememberEstimate, storedGuidance, validateGuidance, type ResolvedJob } from "../src/service/jobs";
 import { SERVICE_MCP_INSTRUCTIONS, ServiceSession, registerServiceTools } from "../src/service/mcp";
 import { fixtureCli } from "./fixtures/cli";
 
@@ -413,6 +413,20 @@ describe("stored estimate guidance", () => {
     expect(entry()).not.toHaveProperty("guidance");
     expect(entry()).not.toHaveProperty("guidanceFile");
   });
+
+  for (const field of ["guidance", "guidanceFile"] as const) {
+    test(`a pending estimate whose stored ${field} is not text is refused and can still be cancelled by id`, () => {
+      rememberEstimate(baseUrl, id, job, "/work/guidance.md");
+      const path = join(configHome, "secstant", "jobs.json");
+      const stored = JSON.parse(readFileSync(path, "utf-8"));
+      stored[baseUrl][0][field] = 42;
+      writeFileSync(path, JSON.stringify(stored));
+      expect(refusal(() => storedGuidance(entry(), "cccccccc", "cancel it")).message)
+        .toBe("the guidance stored with pending estimate cccccccc on this computer is not valid, clear the estimate: cancel it");
+      expect(cancelPendingEstimate(baseUrl, id)).toEqual({ id, cancelled: true });
+      expect(entry()).toMatchObject({ id, state: "cancelled" });
+    });
+  }
 
   test("cancelling the estimate drops the guidance and its file", () => {
     rememberEstimate(baseUrl, id, job, "/work/guidance.md");
