@@ -307,7 +307,7 @@ async function preflight(service: ServiceClient, accountId: string, options: { e
   const pending = await findPendingEstimate(service, options.estimateId);
   if (!pending) return;
   const { remembered } = pending;
-  const guidance = storedGuidance(remembered, pending.reference, `call secstant_estimate_cancel with estimate_id ${remembered.id}`);
+  const guidance = storedGuidance(service.baseUrl, remembered, `call secstant_estimate_cancel with estimate_id ${remembered.id}`);
   throw new ToolError(
     "pending_estimate",
     `estimate ${pending.reference} is pending, start its scan: call secstant_scan_start with the scan_arguments of this error, or cancel it: call secstant_estimate_cancel with the estimate_id of this error`,

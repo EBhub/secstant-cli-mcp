@@ -374,8 +374,7 @@ function rememberedEstimates(baseUrl: string): RememberedJob[] {
 }
 
 export function rememberEstimate(baseUrl: string, id: string, job: ResolvedJob, guidanceFile?: string): void {
-  const guidance = job.guidance ? { guidance: job.guidance, ...(guidanceFile ? { guidanceFile } : {}) } : {};
-  rememberJob(baseUrl, id, job, { state: "pending", ...guidance });
+  rememberJob(baseUrl, id, job, { state: "pending", ...(job.guidance ? { guidance: job.guidance, guidanceFile } : {}) });
 }
 
 export function rememberScan(baseUrl: string, id: string, job: ResolvedJob, cost: { usd?: number | null; credits?: number | null }): void {
@@ -491,13 +490,22 @@ export function cancelPendingEstimate(baseUrl: string, reference?: string): { id
   return { id: remembered.id, cancelled: true };
 }
 
-export function storedGuidance(remembered: RememberedJob, reference: string, cancel: string): string | undefined {
-  const { guidance, guidanceFile } = remembered;
+function optionalString(value: unknown): boolean {
+  return value === undefined || typeof value === "string";
+}
+
+function pendingReference(baseUrl: string, id: string): string {
+  return estimateReference(baseUrl, id) ?? shortId(id);
+}
+
+export function storedGuidance(baseUrl: string, remembered: RememberedJob, cancel: string): string | undefined {
+  const corrupt = () => invalid(`the guidance stored with pending estimate ${pendingReference(baseUrl, remembered.id)} on this computer is not valid, clear the estimate: ${cancel}`);
+  if (!optionalString(remembered.guidance) || !optionalString(remembered.guidanceFile)) throw corrupt();
   try {
-    const fileValid = guidanceFile === undefined || typeof guidanceFile === "string";
-    if (fileValid && (guidance === undefined || typeof guidance === "string")) return validateGuidance(guidance);
-  } catch {}
-  throw invalid(`the guidance stored with pending estimate ${reference} on this computer is not valid, clear the estimate: ${cancel}`);
+    return validateGuidance(remembered.guidance);
+  } catch {
+    throw corrupt();
+  }
 }
 
 export interface PendingEstimate {
@@ -520,7 +528,7 @@ export async function findPendingEstimate(client: ServiceClient, except?: string
       closeEstimate(client.baseUrl, remembered.id, "closed");
       continue;
     }
-    return { remembered, reference: estimateReference(client.baseUrl, remembered.id) ?? shortId(remembered.id), status: estimate.status };
+    return { remembered, reference: pendingReference(client.baseUrl, remembered.id), status: estimate.status };
   }
   return null;
 }
@@ -543,8 +551,7 @@ export function recallEstimate(baseUrl: string, reference: string, named = `--es
     (match.baseSha !== null && !BASE_SHA.test(match.baseSha)) ||
     !Array.isArray(match.scope) || !match.scope.every(path => typeof path === "string") ||
     (match.teamId !== null && typeof match.teamId !== "string") ||
-    (match.guidance !== undefined && typeof match.guidance !== "string") ||
-    (match.guidanceFile !== undefined && typeof match.guidanceFile !== "string")
+    !optionalString(match.guidance) || !optionalString(match.guidanceFile)
   ) return null;
   return match;
 }

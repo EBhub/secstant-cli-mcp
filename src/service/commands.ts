@@ -1,6 +1,7 @@
 import { closeSync, existsSync, fstatSync, openSync, readSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { resolve } from "node:path";
 import { ToolError, UsageError, annotated, errorBody, errorText } from "../kernel/errors";
+import { errorMessageOf } from "../kernel/http";
 import { cliVersion, type CommandGroup, type CommandInput, type CommandSpec, type OptionSpecs } from "../kernel/framework";
 import { serve } from "../kernel/mcp";
 import {
@@ -51,7 +52,6 @@ import {
   WAIT_OUTAGE_LIMIT_MS,
   cancelPendingEstimate,
   estimateReasonText,
-  estimateReference,
   estimateRequirement,
   findPendingEstimate,
   knownIdempotencyKey,
@@ -284,39 +284,44 @@ function unreadableReason(error: unknown): string {
   if (code === "ENOENT") return "it does not exist";
   if (code === "EACCES" || code === "EPERM") return "permission denied";
   if (code === "EISDIR") return "it is a directory";
-  return code ?? (error instanceof Error ? error.message : String(error));
+  return code ?? errorMessageOf(error);
+}
+
+function readHead(path: string, limit: number): { bytes: Uint8Array; size: number | null } {
+  const fd = openSync(path, "r");
+  try {
+    const buffer = Buffer.alloc(limit);
+    let length = 0;
+    while (length < limit) {
+      const read = readSync(fd, buffer, length, limit - length, null);
+      if (read === 0) break;
+      length += read;
+    }
+    const stats = fstatSync(fd);
+    return { bytes: buffer.subarray(0, length), size: stats.isFile() ? stats.size : null };
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function readGuidanceFile(input: CommandInput): Guidance | undefined {
   const given = input.string("guidance-file");
   if (given === undefined) return undefined;
   const path = resolve(given);
-  // Read at most a few bytes past the limit, so a huge file, a device or an endless pipe is refused instead of read whole.
-  const cap = MAX_GUIDANCE_BYTES + 4;
-  const buffer = Buffer.alloc(cap + 1);
-  let length = 0;
-  let size: number | null = null;
+  // A few bytes past the limit (room for a BOM) are enough to refuse a huge file, a device or a pipe without reading it whole.
+  const limit = MAX_GUIDANCE_BYTES + 5;
+  let head: { bytes: Uint8Array; size: number | null };
   try {
-    const fd = openSync(path, "r");
-    try {
-      for (let read = -1; read !== 0 && length <= cap; length += read) read = readSync(fd, buffer, length, buffer.length - length, null);
-      if (length > cap) {
-        const stats = fstatSync(fd);
-        size = stats.isFile() ? stats.size : null;
-      }
-    } finally {
-      closeSync(fd);
-    }
+    head = readHead(path, limit);
   } catch (error) {
     throw invalid(`cannot read the guidance file ${path}: ${unreadableReason(error)}`);
   }
-  if (length > cap) {
-    throw invalid(`the guidance file ${path} is ${size === null ? "more than " + MAX_GUIDANCE_BYTES : size} bytes and at most ${MAX_GUIDANCE_BYTES} are accepted, shorten it`);
+  if (head.bytes.length === limit) {
+    throw invalid(`the guidance file ${path} is ${head.size ?? `more than ${MAX_GUIDANCE_BYTES}`} bytes and at most ${MAX_GUIDANCE_BYTES} are accepted, shorten it`);
   }
-  const bytes = buffer.subarray(0, length);
   let decoded: string;
   try {
-    decoded = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    decoded = new TextDecoder("utf-8", { fatal: true }).decode(head.bytes);
   } catch {
     throw invalid(`cannot read the guidance file ${path}: it is not UTF-8 text`);
   }
@@ -329,8 +334,7 @@ function cancelCommand(baseUrl: string, id: string): string {
 }
 
 function rememberedGuidance(baseUrl: string, remembered: RememberedJob): Guidance | undefined {
-  const reference = estimateReference(baseUrl, remembered.id) ?? shortId(remembered.id);
-  const text = storedGuidance(remembered, reference, cancelCommand(baseUrl, remembered.id));
+  const text = storedGuidance(baseUrl, remembered, cancelCommand(baseUrl, remembered.id));
   // No path: the retry command must resend this stored text through --estimate alone, not re-read a file that may have changed.
   return text === undefined ? undefined : { text };
 }
@@ -387,7 +391,7 @@ function jobLabel(job: ResolvedJob): string {
 function scanCommand(baseUrl: string, job: ResolvedJob | (RememberedJob & { accountId: string }), estimateId?: string, idempotencyKey?: string, guidanceFile?: string): string {
   const args = ["secstant", "scan", "start"];
   // Guidance stored without its file (an estimate made through MCP) reaches the scan only through --estimate alone.
-  const targetFromEstimate = Boolean(job.guidance) && !guidanceFile && estimateId !== undefined;
+  const targetFromEstimate = Boolean(job.guidance && !guidanceFile && estimateId);
   if (!targetFromEstimate) {
     args.push(typeof job.repository === "string" ? job.repository : repositoryLabel(job.repository), "--ref", job.commitSha);
     if (job.baseSha) args.push("--base", job.baseSha);
@@ -558,9 +562,9 @@ async function preflight(service: ServiceClient, accountId: string, options: { e
   const pending = await findPendingEstimate(service, options.estimateId);
   if (!pending) return;
   const quote = pending.remembered;
-  storedGuidance(quote, pending.reference, cancelCommand(service.baseUrl, quote.id));
-  const start = scanCommand(service.baseUrl, { ...quote, accountId: quote.scanAttempt?.accountId ?? quote.accountId ?? accountId }, quote.id, quote.scanAttempt?.key, quote.guidanceFile);
   const cancel = cancelCommand(service.baseUrl, quote.id);
+  storedGuidance(service.baseUrl, quote, cancel);
+  const start = scanCommand(service.baseUrl, { ...quote, accountId: quote.scanAttempt?.accountId ?? quote.accountId ?? accountId }, quote.id, quote.scanAttempt?.key, quote.guidanceFile);
   throw new ToolError("pending_estimate", `estimate ${pending.reference} is pending, start its scan: ${start}, or cancel it: ${cancel}`, null, {
     estimate_id: pending.remembered.id,
     estimate_status: pending.status,

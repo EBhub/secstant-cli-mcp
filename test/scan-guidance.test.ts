@@ -421,7 +421,7 @@ describe("stored estimate guidance", () => {
       const stored = JSON.parse(readFileSync(path, "utf-8"));
       stored[baseUrl][0][field] = 42;
       writeFileSync(path, JSON.stringify(stored));
-      expect(refusal(() => storedGuidance(entry(), "cccccccc", "cancel it")).message)
+      expect(refusal(() => storedGuidance(baseUrl, entry(), "cancel it")).message)
         .toBe("the guidance stored with pending estimate cccccccc on this computer is not valid, clear the estimate: cancel it");
       expect(cancelPendingEstimate(baseUrl, id)).toEqual({ id, cancelled: true });
       expect(entry()).toMatchObject({ id, state: "cancelled" });
