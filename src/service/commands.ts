@@ -1,4 +1,4 @@
-import { existsSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { resolve } from "node:path";
 import { ToolError, UsageError, annotated, errorBody, errorText } from "../kernel/errors";
 import { cliVersion, type CommandGroup, type CommandInput, type CommandSpec, type OptionSpecs } from "../kernel/framework";
@@ -44,7 +44,7 @@ import {
   selectFindings,
   severityCounts,
 } from "./findings";
-import { repositoryLabel } from "./github";
+import { invalid, repositoryLabel } from "./github";
 import {
   ESTIMATE_TYPICAL_SECONDS,
   WAIT_OUTAGE_LIMIT_MS,
@@ -66,6 +66,7 @@ import {
   shortId,
   submitEstimate,
   submitScan,
+  validateGuidance,
   validateIdempotencyKey,
   waitForEstimate,
   waitForScan,
@@ -110,6 +111,7 @@ const JOB_OPTIONS: OptionSpecs = {
   token: { type: "string", description: "GitHub token for a private repository (default: SECSTANT_GITHUB_TOKEN)", valueName: "token" },
   wait: { type: "boolean", description: "Wait until it ends" },
   "deep-estimate": { type: "boolean", description: "Price the scan by building the repository: more exact, about 20 minutes or more" },
+  "guidance-file": { type: "string", description: "File with guidance for the review: documentation, invariants, threat model (at most 16384 bytes, sent with the scan only)", valueName: "path" },
 };
 
 const PAGING_OPTIONS: OptionSpecs = {
@@ -269,7 +271,40 @@ const statusCommands: CommandSpec<ServiceContext>[] = [
   },
 ];
 
-export function jobInput(input: CommandInput, remembered: RememberedJob | null = null): JobInput {
+interface GuidanceFile {
+  text: string;
+  path: string;
+}
+
+function unreadableReason(error: unknown): string {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  if (code === "ENOENT") return "it does not exist";
+  if (code === "EACCES" || code === "EPERM") return "permission denied";
+  if (code === "EISDIR") return "it is a directory";
+  return code ?? (error instanceof Error ? error.message : String(error));
+}
+
+function readGuidanceFile(input: CommandInput): GuidanceFile | undefined {
+  const given = input.string("guidance-file");
+  if (given === undefined) return undefined;
+  const path = resolve(given);
+  let bytes: Uint8Array;
+  try {
+    bytes = readFileSync(path);
+  } catch (error) {
+    throw invalid(`cannot read the guidance file ${path}: ${unreadableReason(error)}`);
+  }
+  let decoded: string;
+  try {
+    decoded = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw invalid(`cannot read the guidance file ${path}: it is not UTF-8 text`);
+  }
+  const text = validateGuidance(decoded, `the guidance file ${path}`);
+  return text === undefined ? undefined : { text, path };
+}
+
+export function jobInput(input: CommandInput, remembered: RememberedJob | null = null, guidance?: GuidanceFile): JobInput {
   if (input.has("base") && input.flag("base-last-scan")) throw new UsageError("give either --base or --base-last-scan, not both");
   const token = input.string("token") ?? process.env.SECSTANT_GITHUB_TOKEN;
   if (input.positionals[0] === undefined && remembered) {
@@ -284,6 +319,7 @@ export function jobInput(input: CommandInput, remembered: RememberedJob | null =
       scope: remembered.scope,
       team: remembered.teamId ?? undefined,
       token,
+      guidance: guidance?.text,
     };
   }
   return {
@@ -294,6 +330,7 @@ export function jobInput(input: CommandInput, remembered: RememberedJob | null =
     scope: input.list("scope"),
     team: input.string("team"),
     token,
+    guidance: guidance?.text,
   };
 }
 
@@ -316,11 +353,12 @@ function jobLabel(job: ResolvedJob): string {
   return `${repositoryLabel(job.repository)} @ ${job.commitSha.slice(0, 12)}${base}${scope}`;
 }
 
-function scanCommand(baseUrl: string, job: ResolvedJob | (RememberedJob & { accountId: string }), estimateId?: string, idempotencyKey?: string): string {
+function scanCommand(baseUrl: string, job: ResolvedJob | (RememberedJob & { accountId: string }), estimateId?: string, idempotencyKey?: string, guidanceFile?: string): string {
   const repository = typeof job.repository === "string" ? job.repository : repositoryLabel(job.repository);
   const args = ["secstant", "scan", "start", repository, "--ref", job.commitSha];
   if (job.baseSha) args.push("--base", job.baseSha);
   for (const path of job.scope) args.push(`--scope=${path}`);
+  if (guidanceFile) args.push("--guidance-file", guidanceFile);
   const accountId = "account" in job ? job.account.company.id : job.accountId;
   args.push("--account-id", accountId);
   if (job.teamId) args.push("--team", job.teamId);
@@ -522,19 +560,21 @@ const estimateCommands: CommandSpec<ServiceContext>[] = [
       "Prices the scan from the sizes of the repository's source files, in about a minute.",
       "--deep-estimate builds the repository on the service: more exact, about 20 minutes or more. A scan with --base or --base-last-scan always gets a deep estimate.",
       "Prints the `scan start` command for this estimate.",
+      "--guidance-file is not sent with the estimate and does not change its cost. The printed command sends it with the scan.",
       "The estimate is pending until a scan uses it or `estimate cancel` clears it. No other estimate or scan starts while one is pending.",
       "<repository> is owner/name or a github.com URL.",
     ].join("\n"),
     options: JOB_OPTIONS,
     positionals: { min: 1, max: 1 },
     async run(context, input) {
+      const guidance = readGuidanceFile(input);
       await requireMinimumVersion(cliVersion());
-      const { job, service } = await prepareJob(await context.service(), jobInput(input));
+      const { job, service } = await prepareJob(await context.service(), jobInput(input, null, guidance));
       await preflight(service, job.account.company.id);
       const accepted = await submitEstimate(service, job, { deep: input.flag("deep-estimate") });
-      rememberEstimate(service.baseUrl, accepted.id, job);
+      rememberEstimate(service.baseUrl, accepted.id, job, guidance?.path);
       const seconds = accepted.estimated_completion_seconds ?? ESTIMATE_TYPICAL_SECONDS;
-      const next = scanCommand(service.baseUrl, job, accepted.id);
+      const next = scanCommand(service.baseUrl, job, accepted.id, undefined, guidance?.path);
       if (!input.flag("wait")) {
         context.output(
           {
@@ -713,6 +753,7 @@ const scanCommands: CommandSpec<ServiceContext>[] = [
     },
     positionals: { min: 0, max: 1 },
     async run(context, input) {
+      const guidance = readGuidanceFile(input);
       await requireMinimumVersion(cliVersion());
       const recover = input.flag("recover");
       const expectedAccountId = input.string("account-id");
@@ -732,7 +773,7 @@ const scanCommands: CommandSpec<ServiceContext>[] = [
         throw new ToolError("account_mismatch", "The specified account differs from the account that created this estimate.");
       }
       const { job, service } = await prepareJob(client, {
-        ...jobInput(input, remembered),
+        ...jobInput(input, remembered, guidance),
         expectedAccountId: remembered?.accountId ?? expectedAccountId,
         recover,
         pinTeam: input.flag("pin-team") || (useRememberedTarget && remembered !== null),
@@ -752,7 +793,7 @@ const scanCommands: CommandSpec<ServiceContext>[] = [
         if (requirement.required) {
           const reason = estimateReasonText(requirement);
           const created = await submitEstimate(service, job, { deep: input.flag("deep-estimate") });
-          rememberEstimate(service.baseUrl, created.id, job);
+          rememberEstimate(service.baseUrl, created.id, job, guidance?.path);
           estimateId = created.id;
           context.info(
             [
@@ -761,12 +802,12 @@ const scanCommands: CommandSpec<ServiceContext>[] = [
               "The scan is submitted when the estimate completes.",
             ].join("\n"),
           );
-          estimate = await requiredEstimate(context, service, created.id, scanCommand(service.baseUrl, job, created.id, idempotencyKey), resolvedDetails(job));
+          estimate = await requiredEstimate(context, service, created.id, scanCommand(service.baseUrl, job, created.id, idempotencyKey, guidance?.path), resolvedDetails(job));
         }
       }
 
       context.info(`Idempotency key: ${idempotencyKey}`);
-      const retry = scanCommand(service.baseUrl, job, estimateId, idempotencyKey);
+      const retry = scanCommand(service.baseUrl, job, estimateId, idempotencyKey, guidance?.path);
       const recovery = "Use the same account" + (job.token ? " and the same GitHub token in SECSTANT_GITHUB_TOKEN." : ".");
       const accepted = await withInterruptHint(context, `The scan may have been accepted. ${recovery}`, retry, () =>
         submitScan(service, job, estimateId, idempotencyKey, `${recovery} Retry with: ${retry}`),

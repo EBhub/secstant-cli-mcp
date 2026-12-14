@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -13,6 +13,7 @@ import { ServiceClient } from "../src/service/api";
 import { ServiceContext } from "../src/service/context";
 import { MAX_GUIDANCE_BYTES, buildJobRequest, cancelPendingEstimate, markEstimateUsed, rememberEstimate, validateGuidance, type ResolvedJob } from "../src/service/jobs";
 import { SERVICE_MCP_INSTRUCTIONS, ServiceSession, registerServiceTools } from "../src/service/mcp";
+import { fixtureCli } from "./fixtures/cli";
 
 const commit = "a".repeat(40);
 const serviceUrl = "https://fixture.invalid";
@@ -385,5 +386,135 @@ describe("stored estimate guidance", () => {
     expect(entry()).toMatchObject({ id, state: "cancelled" });
     expect(entry()).not.toHaveProperty("guidance");
     expect(entry()).not.toHaveProperty("guidanceFile");
+  });
+});
+
+describe.skipIf(process.platform === "win32")("CLI guidance", () => {
+  const repo = "acme/example";
+  const estimateId = "est_eeeeeeee-1111-2222-3333-444444444444";
+  const text = "## Threat model\nThe owner key is trusted. Pausing is off by default.\n";
+
+  let home: string;
+  let server: ReturnType<typeof Bun.serve>;
+  let cli: ReturnType<typeof fixtureCli>;
+  let requests: number;
+  let requiresEstimate: boolean;
+  let failScans: number;
+  let estimateBodies: { options: Record<string, unknown> }[];
+  let scanBodies: { options: Record<string, unknown> }[];
+  let accepted: Set<string>;
+
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), "secstant-guidance-cli-"));
+    requests = 0;
+    requiresEstimate = false;
+    failScans = 0;
+    estimateBodies = [];
+    scanBodies = [];
+    accepted = new Set();
+    server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        requests++;
+        const path = new URL(request.url).pathname;
+        if (path.endsWith("/company")) return Response.json({ company: { id: "account-a", name: "Acme", credits: { estimateRequired: requiresEstimate } } });
+        if (path.endsWith("/units")) return Response.json({ units: [] });
+        if (path.endsWith("/estimates") && request.method === "POST") {
+          estimateBodies.push(await request.json());
+          return Response.json({ id: estimateId });
+        }
+        if (path.endsWith("/" + estimateId)) return Response.json({ id: estimateId, status: "completed", estimated_credits: 3 });
+        if (path.endsWith("/scans") && request.method === "POST") {
+          const key = request.headers.get("Idempotency-Key")!;
+          scanBodies.push(await request.json());
+          const replayed = accepted.has(key);
+          accepted.add(key);
+          if (failScans > 0) {
+            failScans--;
+            return new Response("upstream failed", { status: 502 });
+          }
+          return Response.json({ id: "scan_" + key, replayed });
+        }
+        if (/\/scans\/scan_/.test(path)) return Response.json({ id: path.split("/").pop(), status: "completed", findings: [] });
+        return new Response(null, { status: 404 });
+      },
+    });
+    cli = fixtureCli(home, { env: { SECSTANT_SERVICE: server.url.origin, SECSTANT_NO_BROWSER: "1" } });
+  });
+
+  afterEach(() => {
+    server.stop(true);
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  async function result(child: ReturnType<typeof cli.run>) {
+    const [stdout, stderr, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    return { result: stdout.trim() ? JSON.parse(stdout) : null, stderr, exit };
+  }
+
+  function guidanceFile(name = "guidance.md", content: string | Uint8Array = text): string {
+    const path = join(home, name);
+    writeFileSync(path, content);
+    return path;
+  }
+
+  test("estimate create prints the absolute guidance file in the scan command, and that command sends it with the scan only", async () => {
+    const file = guidanceFile();
+    const quote = await result(cli.run(["estimate", "create", repo, "--deep-estimate", "--guidance-file", relative(cli.cwd, file), "--json"]));
+    expect(quote.exit).toBe(0);
+    expect(quote.result.scan_command).toContain(" --guidance-file " + file + " ");
+    expect(estimateBodies).toHaveLength(1);
+    expect(estimateBodies[0].options).not.toHaveProperty("documentation");
+    const started = await result(cli.runPrinted(quote.result.scan_command));
+    expect(started.exit).toBe(0);
+    expect(scanBodies.map((body) => body.options.documentation)).toEqual([text]);
+  });
+
+  test("scan start sends the guidance, and its retry command after a lost receipt sends it again and recovers the scan", async () => {
+    const file = guidanceFile();
+    failScans = 1;
+    const first = await result(cli.run(["scan", "start", repo, "--guidance-file", file, "--json"]));
+    expect(first.exit).toBe(1);
+    expect(first.result.code).toBe("submission_unknown");
+    const command = first.result.error.split("Retry with: ")[1];
+    expect(command).toContain(" --guidance-file " + file + " ");
+    const recovered = await result(cli.runPrinted(command));
+    expect(recovered.exit).toBe(0);
+    expect(recovered.result).toMatchObject({ replayed: true });
+    expect(scanBodies.map((body) => body.options.documentation)).toEqual([text, text]);
+  });
+
+  test("a required estimate is created without the guidance and the scan sends it", async () => {
+    const file = guidanceFile();
+    requiresEstimate = true;
+    const started = await result(cli.run(["scan", "start", repo, "--deep-estimate", "--guidance-file", file, "--json"]));
+    expect(started.exit).toBe(0);
+    expect(estimateBodies[0].options).not.toHaveProperty("documentation");
+    expect(scanBodies.map((body) => body.options.documentation)).toEqual([text]);
+    const entries: Record<string, unknown>[] = JSON.parse(readFileSync(join(home, "config", "secstant", "jobs.json"), "utf-8"))[server.url.origin];
+    expect(entries.find((entry) => entry.id === estimateId)).toMatchObject({ state: "used" });
+    for (const entry of entries) {
+      expect(entry).not.toHaveProperty("guidance");
+      expect(entry).not.toHaveProperty("guidanceFile");
+    }
+  });
+
+  test("an unreadable or invalid guidance file stops estimate create and scan start before any request", async () => {
+    const cases: [string, string][] = [
+      [join(home, "missing.md"), "cannot read the guidance file " + join(home, "missing.md") + ": it does not exist"],
+      [home, "cannot read the guidance file " + home + ": it is a directory"],
+      [guidanceFile("latin1.md", new Uint8Array([0x41, 0xe9, 0x0a])), "cannot read the guidance file " + join(home, "latin1.md") + ": it is not UTF-8 text"],
+      [guidanceFile("long.md", "x".repeat(16385)), "the guidance file " + join(home, "long.md") + " is 16385 bytes and at most 16384 are accepted, shorten it"],
+      [guidanceFile("nul.md", "a\u0000b"), "the guidance file " + join(home, "nul.md") + " contains a NUL character, remove it"],
+    ];
+    for (const command of [["estimate", "create", repo, "--deep-estimate"], ["scan", "start", repo]]) {
+      for (const [file, message] of cases) {
+        const refused = await result(cli.run([...command, "--guidance-file", file]));
+        expect(refused.exit).toBe(2);
+        expect(refused.stderr).toContain("error: " + message + "\n");
+      }
+    }
+    expect(requests).toBe(0);
   });
 });
