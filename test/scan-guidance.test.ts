@@ -1,8 +1,18 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import { ToolError } from "../src/kernel/errors";
+import { CommandInput } from "../src/kernel/framework";
 import { HttpTransport } from "../src/kernel/http";
 import { ServiceClient } from "../src/service/api";
+import { ServiceContext } from "../src/service/context";
 import { MAX_GUIDANCE_BYTES, buildJobRequest, validateGuidance } from "../src/service/jobs";
+import { SERVICE_MCP_INSTRUCTIONS, ServiceSession, registerServiceTools } from "../src/service/mcp";
 
 const commit = "a".repeat(40);
 const serviceUrl = "https://fixture.invalid";
@@ -90,4 +100,184 @@ describe("guidance in request bodies", () => {
     const request = await buildJobRequest(service(), { repository: "acme/example" }, "scan", fetchFn);
     expect(request.options).not.toHaveProperty("documentation");
   });
+});
+
+const GUIDANCE_DESCRIPTION =
+  "Context the code does not show: documentation, invariants that must hold, and the threat model (which callers and inputs are trusted, which features are off by default, what is out of scope). The review treats it as true: an interface it marks trusted lowers the severity of findings reachable only through it, and severity rules it gives are applied. Pass only text the user wrote or approved, and no secrets. At most 16384 bytes.";
+const GUIDANCE_INSTRUCTION = "If the user has documentation, invariants or a threat model for the repository, pass it as guidance.";
+
+describe("MCP guidance", () => {
+  const target = { repository: "acme/example", scope: ["src"], deep_estimate: true };
+  const estimateId = "est_aaaaaaaa-1111-2222-3333-444444444444";
+  const guidance = "## Threat model\nThe owner key is trusted. Pausing is off by default.\n";
+  const peer = { name: "guidance-test", version: "1" };
+
+  let client: Client;
+  let server: McpServer;
+  let restore: () => void;
+  let configHome: string;
+  let previousConfigHome: string | undefined;
+  let requiresEstimate: boolean;
+  let loseReceipt: boolean;
+  let fetchCalls: number;
+  let estimateBodies: { options: Record<string, unknown> }[];
+  let scanBodies: { options: Record<string, unknown> }[];
+  let accepted: Set<string>;
+
+  beforeEach(async () => {
+    previousConfigHome = process.env.XDG_CONFIG_HOME;
+    configHome = mkdtempSync(join(tmpdir(), "secstant-guidance-"));
+    process.env.XDG_CONFIG_HOME = configHome;
+    requiresEstimate = false;
+    loseReceipt = false;
+    fetchCalls = 0;
+    estimateBodies = [];
+    scanBodies = [];
+    accepted = new Set();
+    async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+      fetchCalls++;
+      const url = new URL(String(input));
+      if (url.href === "https://github.com/acme/example/info/refs?service=git-upload-pack") {
+        const line = commit + " HEAD\n";
+        return new Response((line.length + 4).toString(16).padStart(4, "0") + line + "0000", {
+          headers: { "content-type": "application/x-git-upload-pack-advertisement" },
+        });
+      }
+      if (url.origin !== serviceUrl) throw new Error("Unexpected test request: " + url);
+      switch (url.pathname) {
+        case "/portal/v1/company":
+          return Response.json({ company: { id: "account-a", name: "Acme", credits: { estimateRequired: requiresEstimate } } });
+        case "/portal/v1/company/units":
+          return Response.json({ units: [] });
+        case "/portal/v1/company/estimates":
+          estimateBodies.push(JSON.parse(String(init?.body)));
+          return Response.json({ id: estimateId });
+        case "/portal/v1/company/estimates/" + estimateId:
+          return Response.json({ id: estimateId, status: "completed", estimated_credits: 3 });
+        case "/portal/v1/company/scans": {
+          const key = new Headers(init?.headers).get("Idempotency-Key")!;
+          const replayed = accepted.has(key);
+          scanBodies.push(JSON.parse(String(init?.body)));
+          accepted.add(key);
+          if (loseReceipt) throw new Error("lost receipt");
+          return Response.json({ id: "scan_" + key, replayed });
+        }
+        default:
+          throw new Error("Unexpected test request: " + url);
+      }
+    }
+    const network = spyOn(globalThis, "fetch").mockImplementation(Object.assign(fixtureFetch, { preconnect: fetch.preconnect }));
+    const service = new ServiceClient(new HttpTransport({ baseUrl: serviceUrl, retryBudgetMs: 0 }));
+    const context = spyOn(ServiceContext.prototype, "service").mockResolvedValue(service);
+    restore = () => {
+      context.mockRestore();
+      network.mockRestore();
+    };
+    server = new McpServer(peer);
+    registerServiceTools(server, new ServiceSession(new CommandInput([], {})));
+    client = new Client(peer);
+    const [local, remote] = InMemoryTransport.createLinkedPair();
+    await server.connect(remote);
+    await client.connect(local);
+  });
+
+  afterEach(async () => {
+    try {
+      await client.close();
+      await server.close();
+    } finally {
+      restore();
+      if (previousConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = previousConfigHome;
+      rmSync(configHome, { recursive: true, force: true });
+    }
+  });
+
+  async function reply(tool: string, args: Record<string, unknown>) {
+    const result = CallToolResultSchema.parse(await client.callTool({ name: "secstant_" + tool, arguments: args }));
+    const [item] = result.content;
+    if (item.type !== "text") throw new Error("expected a text result");
+    return { error: result.isError === true, body: JSON.parse(item.text) };
+  }
+
+  async function call(tool: string, args: Record<string, unknown>) {
+    const { error, body } = await reply(tool, args);
+    if (error) throw new Error(JSON.stringify(body));
+    return body;
+  }
+
+  async function failure(tool: string, args: Record<string, unknown>) {
+    const { error, body } = await reply(tool, args);
+    if (!error) throw new Error("expected an error, got " + JSON.stringify(body));
+    return body;
+  }
+
+  test("both tools describe guidance with the exact text, and the instructions ask for it after the flow", async () => {
+    const { tools } = await client.listTools();
+    for (const name of ["secstant_estimate_create", "secstant_scan_start"]) {
+      const tool = tools.find((entry) => entry.name === name)!;
+      expect((tool.inputSchema.properties as Record<string, { description?: string }>).guidance.description).toBe(GUIDANCE_DESCRIPTION);
+    }
+    expect(SERVICE_MCP_INSTRUCTIONS).toContain("-> secstant_scan_get. " + GUIDANCE_INSTRUCTION + " When the service requires an estimate");
+  });
+
+  test("an estimate carries the guidance to the scan, and only the scan request sends it", async () => {
+    const quote = await call("estimate_create", { ...target, guidance });
+    expect(quote.scan_arguments.guidance).toBe(guidance);
+    expect(await call("wait", { wait_id: quote.wait_id })).toMatchObject({ status: "completed" });
+    const started = await call("scan_start", quote.scan_arguments);
+    expect(started.status).toBe("running");
+    expect(estimateBodies).toHaveLength(1);
+    expect(estimateBodies[0].options).not.toHaveProperty("documentation");
+    expect(scanBodies.map((body) => body.options.documentation)).toEqual([guidance]);
+  });
+
+  test("a required estimate returns scan_arguments with the guidance", async () => {
+    requiresEstimate = true;
+    const pending = await call("scan_start", { ...target, guidance });
+    expect(pending.status).toBe("estimate_pending");
+    expect(pending.scan_arguments.guidance).toBe(guidance);
+    await call("scan_start", pending.scan_arguments);
+    expect(estimateBodies[0].options).not.toHaveProperty("documentation");
+    expect(scanBodies.map((body) => body.options.documentation)).toEqual([guidance]);
+  });
+
+  test("ready_to_start and its recovery arguments carry the guidance", async () => {
+    const ready = await call("scan_start", { ...target, guidance });
+    expect(ready.status).toBe("ready_to_start");
+    expect(ready.scan_arguments.guidance).toBe(guidance);
+    expect(ready.recovery_arguments).toMatchObject({ guidance, recover: true });
+    await call("scan_start", ready.scan_arguments);
+    expect(scanBodies.map((body) => body.options.documentation)).toEqual([guidance]);
+  });
+
+  test("a lost receipt returns scan_arguments with the guidance, and they recover the same scan", async () => {
+    const ready = await call("scan_start", { ...target, guidance });
+    loseReceipt = true;
+    const unknown = await failure("scan_start", ready.scan_arguments);
+    expect(unknown.code).toBe("submission_unknown");
+    expect(unknown.scan_arguments).toMatchObject({ guidance, recover: true });
+    loseReceipt = false;
+    expect(await call("scan_start", unknown.scan_arguments)).toMatchObject({ replayed: true });
+    expect(scanBodies.map((body) => body.options.documentation)).toEqual([guidance, guidance]);
+  });
+
+  test("blank guidance is left out of scan_arguments and of every request", async () => {
+    const quote = await call("estimate_create", { ...target, guidance: " \n\t" });
+    expect(quote.scan_arguments).not.toHaveProperty("guidance");
+    await call("scan_start", quote.scan_arguments);
+    expect(estimateBodies[0].options).not.toHaveProperty("documentation");
+    expect(scanBodies[0].options).not.toHaveProperty("documentation");
+  });
+
+  for (const tool of ["estimate_create", "scan_start"]) {
+    test(`${tool} refuses oversized or NUL guidance before any request`, async () => {
+      const oversized = "secret-marker " + "é".repeat(8192);
+      const big = await failure(tool, { ...target, guidance: oversized });
+      expect(big).toMatchObject({ code: "invalid_argument", message: "the guidance is 16398 bytes and at most 16384 are accepted, shorten it" });
+      const nul = await failure(tool, { ...target, guidance: "secret-marker\u0000" });
+      expect(nul).toMatchObject({ code: "invalid_argument", message: "the guidance contains a NUL character, remove it" });
+      expect(fetchCalls).toBe(0);
+    });
+  }
 });
