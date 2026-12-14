@@ -26,6 +26,7 @@ export interface JobInput {
   expectedAccountId?: string;
   token?: string;
   estimateId?: string;
+  guidance?: string;
 }
 
 export interface ResolvedJob {
@@ -38,6 +39,7 @@ export interface ResolvedJob {
   teamId: string | null;
   token: string | undefined;
   account: AccountResponse;
+  guidance: string | null;
 }
 
 interface LastScan {
@@ -47,6 +49,7 @@ interface LastScan {
 }
 
 const MAX_SCOPE_PATHS = 200;
+export const MAX_GUIDANCE_BYTES = 16384;
 const MAX_REF_LENGTH = 255;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -123,6 +126,14 @@ function validateToken(input: string | undefined): string | undefined {
     throw invalid("the GitHub token is not valid, give a personal access token with read access to the repository's contents");
   }
   return token;
+}
+
+export function validateGuidance(text: string | undefined, what = "the guidance"): string | undefined {
+  if (text === undefined) return undefined;
+  if (text.includes("\u0000")) throw invalid(`${what} contains a NUL character, remove it`);
+  const bytes = Buffer.byteLength(text, "utf8");
+  if (bytes > MAX_GUIDANCE_BYTES) throw invalid(`${what} is ${bytes} bytes and at most ${MAX_GUIDANCE_BYTES} are accepted, shorten it`);
+  return text.trim() ? text : undefined;
 }
 
 export function validateIdempotencyKey(input: string | undefined, recover = false, accountId?: string): string | undefined {
@@ -216,6 +227,7 @@ export async function prepareJob(client: ServiceClient, input: JobInput, signal?
   }
   const scope = validateScopePaths(input.scope);
   const token = validateToken(input.token);
+  const guidance = validateGuidance(input.guidance) ?? null;
 
   const probe = new AbortController();
   const advertised = readAdvertisement(repository, token, fetchFn, probe.signal);
@@ -267,7 +279,7 @@ export async function prepareJob(client: ServiceClient, input: JobInput, signal?
     }
     await checkBaseIsAncestor(repository, baseSha, head.commitSha, token, fetchFn);
   }
-  return { service, job: { repository, commitSha: head.commitSha, refName: head.refName, baseSha, baseScanId, scope, teamId, token, account } };
+  return { service, job: { repository, commitSha: head.commitSha, refName: head.refName, baseSha, baseScanId, scope, teamId, token, account, guidance } };
 }
 
 const JOB_ID_PREFIX = /^(scan|est)_/;
@@ -527,7 +539,7 @@ export function estimateReference(baseUrl: string, id: string): string | null {
 
 type CountedFile = { path: string; tokens: number };
 
-function requestOf(job: ResolvedJob, options: { estimateId?: string; buildEstimate?: boolean; countedFiles?: CountedFile[] }): JobRequest {
+function requestOf(job: ResolvedJob, options: { estimateId?: string; buildEstimate?: boolean; countedFiles?: CountedFile[]; documentation?: string }): JobRequest {
   const label = repositoryLabel(job.repository);
   const counted = options.countedFiles;
   return {
@@ -549,6 +561,7 @@ function requestOf(job: ResolvedJob, options: { estimateId?: string; buildEstima
       ...(options.estimateId ? { source_estimate_id: options.estimateId } : {}),
       description: `${label} @ ${job.commitSha.slice(0, 12)}`,
       ...(options.buildEstimate !== undefined ? { build_estimate: options.buildEstimate } : {}),
+      ...(options.documentation ? { documentation: options.documentation } : {}),
     },
   };
 }
@@ -558,7 +571,7 @@ function estimateRequest(job: ResolvedJob, countedFiles?: CountedFile[]): JobReq
 }
 
 function scanRequest(job: ResolvedJob, estimateId?: string): JobRequest {
-  return requestOf(job, { estimateId });
+  return requestOf(job, { estimateId, documentation: job.guidance ?? undefined });
 }
 
 export async function buildJobRequest(
