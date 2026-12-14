@@ -344,6 +344,8 @@ export interface RememberedJob {
   state?: EstimateState;
   scanId?: string;
   scanAttempt?: { key: string; accountId: string };
+  guidance?: string;
+  guidanceFile?: string;
 }
 
 type EstimateState = "pending" | "used" | "cancelled" | "closed";
@@ -371,8 +373,9 @@ function rememberedEstimates(baseUrl: string): RememberedJob[] {
   return rememberedJobs(baseUrl).filter((entry) => entry.id.startsWith(ESTIMATE_ID_PREFIX));
 }
 
-export function rememberEstimate(baseUrl: string, id: string, job: ResolvedJob): void {
-  rememberJob(baseUrl, id, job, { state: "pending" });
+export function rememberEstimate(baseUrl: string, id: string, job: ResolvedJob, guidanceFile?: string): void {
+  const guidance = job.guidance ? { guidance: job.guidance, ...(guidanceFile ? { guidanceFile } : {}) } : {};
+  rememberJob(baseUrl, id, job, { state: "pending", ...guidance });
 }
 
 export function rememberScan(baseUrl: string, id: string, job: ResolvedJob, cost: { usd?: number | null; credits?: number | null }): void {
@@ -459,7 +462,11 @@ function rememberJob(baseUrl: string, id: string, job: ResolvedJob, extra: Parti
 
 function closeEstimate(baseUrl: string, id: string, state: EstimateState, scanId?: string): void {
   writeJobs(baseUrl, (entries) =>
-    entries.map((entry) => (entry.id === id && entry.state === "pending" ? { ...entry, state, ...(scanId ? { scanId } : {}) } : entry)),
+    entries.map((entry) => {
+      if (entry.id !== id || entry.state !== "pending") return entry;
+      const { guidance, guidanceFile, ...kept } = entry;
+      return { ...kept, state, ...(scanId ? { scanId } : {}) };
+    }),
   );
 }
 
@@ -481,6 +488,14 @@ export function cancelPendingEstimate(baseUrl: string, reference?: string): { id
     throw new ToolError("cancel_failed", `${jobsPath()} could not be written`);
   }
   return { id: remembered.id, cancelled: true };
+}
+
+export function storedGuidance(remembered: RememberedJob, reference: string, cancel: string): string | undefined {
+  const { guidance } = remembered;
+  try {
+    if (guidance === undefined || typeof guidance === "string") return validateGuidance(guidance);
+  } catch {}
+  throw invalid(`the guidance stored with pending estimate ${reference} on this computer is not valid, clear the estimate: ${cancel}`);
 }
 
 export interface PendingEstimate {
@@ -521,7 +536,9 @@ export function recallEstimate(baseUrl: string, reference: string, named = `--es
     typeof match.commitSha !== "string" || !isObjectId(match.commitSha) ||
     (match.baseSha !== null && !BASE_SHA.test(match.baseSha)) ||
     !Array.isArray(match.scope) || !match.scope.every(path => typeof path === "string") ||
-    (match.teamId !== null && typeof match.teamId !== "string")
+    (match.teamId !== null && typeof match.teamId !== "string") ||
+    (match.guidance !== undefined && typeof match.guidance !== "string") ||
+    (match.guidanceFile !== undefined && typeof match.guidanceFile !== "string")
   ) return null;
   return match;
 }

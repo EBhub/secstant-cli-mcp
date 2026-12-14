@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -11,7 +11,7 @@ import { CommandInput } from "../src/kernel/framework";
 import { HttpTransport } from "../src/kernel/http";
 import { ServiceClient } from "../src/service/api";
 import { ServiceContext } from "../src/service/context";
-import { MAX_GUIDANCE_BYTES, buildJobRequest, validateGuidance } from "../src/service/jobs";
+import { MAX_GUIDANCE_BYTES, buildJobRequest, cancelPendingEstimate, markEstimateUsed, rememberEstimate, validateGuidance, type ResolvedJob } from "../src/service/jobs";
 import { SERVICE_MCP_INSTRUCTIONS, ServiceSession, registerServiceTools } from "../src/service/mcp";
 
 const commit = "a".repeat(40);
@@ -270,6 +270,52 @@ describe("MCP guidance", () => {
     expect(scanBodies[0].options).not.toHaveProperty("documentation");
   });
 
+  function storedEntries(): Record<string, unknown>[] {
+    return JSON.parse(readFileSync(join(configHome, "secstant", "jobs.json"), "utf-8"))[serviceUrl];
+  }
+
+  test("a pending estimate keeps its guidance on this computer, and the pending_estimate error hands it back", async () => {
+    const quote = await call("estimate_create", { ...target, guidance });
+    expect(storedEntries()[0]).toMatchObject({ id: estimateId, state: "pending", guidance });
+    const pending = await failure("estimate_create", { repository: "acme/example" });
+    expect(pending.code).toBe("pending_estimate");
+    const { idempotency_key: _key, ...prepared } = quote.scan_arguments;
+    expect(pending.scan_arguments).toEqual(prepared);
+    const ready = await call("scan_start", pending.scan_arguments);
+    expect(ready.scan_arguments.guidance).toBe(guidance);
+    await call("scan_start", ready.scan_arguments);
+    expect(scanBodies.map((body) => body.options.documentation)).toEqual([guidance]);
+  });
+
+  test("the stored guidance is dropped when the estimate is used and when it is cancelled", async () => {
+    const quote = await call("estimate_create", { ...target, guidance });
+    await call("scan_start", quote.scan_arguments);
+    expect(storedEntries()[0]).toMatchObject({ id: estimateId, state: "used" });
+    expect(storedEntries()[0]).not.toHaveProperty("guidance");
+    rmSync(join(configHome, "secstant", "jobs.json"));
+    await call("estimate_create", { ...target, guidance });
+    expect(await call("estimate_cancel", {})).toEqual({ estimate_id: estimateId, cancelled: true });
+    expect(storedEntries()[0]).toMatchObject({ id: estimateId, state: "cancelled" });
+    expect(storedEntries()[0]).not.toHaveProperty("guidance");
+  });
+
+  test("invalid stored guidance names the pending estimate and how to clear it, and cancelling clears it", async () => {
+    await call("estimate_create", { ...target, guidance });
+    const path = join(configHome, "secstant", "jobs.json");
+    const stored = JSON.parse(readFileSync(path, "utf-8"));
+    stored[serviceUrl][0].guidance = "secret-marker " + "x".repeat(MAX_GUIDANCE_BYTES);
+    writeFileSync(path, JSON.stringify(stored));
+    for (const [tool, args] of [["estimate_create", { repository: "acme/example" }], ["scan_start", { ...target }]] as const) {
+      const refused = await failure(tool, args);
+      expect(refused.code).toBe("invalid_argument");
+      expect(refused.message).toBe(`the guidance stored with pending estimate aaaaaaaa on this computer is not valid, clear the estimate: call secstant_estimate_cancel with estimate_id ${estimateId}`);
+    }
+    expect(scanBodies).toEqual([]);
+    expect(await call("estimate_cancel", { estimate_id: estimateId })).toEqual({ estimate_id: estimateId, cancelled: true });
+    expect(storedEntries()[0]).not.toHaveProperty("guidance");
+    expect((await call("estimate_create", { ...target, guidance })).scan_arguments.guidance).toBe(guidance);
+  });
+
   for (const tool of ["estimate_create", "scan_start"]) {
     test(`${tool} refuses oversized or NUL guidance before any request`, async () => {
       const oversized = "secret-marker " + "é".repeat(8192);
@@ -280,4 +326,64 @@ describe("MCP guidance", () => {
       expect(fetchCalls).toBe(0);
     });
   }
+});
+
+describe("stored estimate guidance", () => {
+  let configHome: string;
+  let previousConfigHome: string | undefined;
+  const baseUrl = "https://fixture.invalid";
+  const id = "est_cccccccc-1111-2222-3333-444444444444";
+  const job = {
+    repository: { url: "https://github.com/acme/example" },
+    commitSha: commit,
+    refName: null,
+    baseSha: null,
+    baseScanId: null,
+    scope: [],
+    teamId: null,
+    token: undefined,
+    account: { company: { id: "account-a", name: "Acme" } },
+    guidance: "The owner key is trusted.",
+  } as unknown as ResolvedJob;
+
+  beforeEach(() => {
+    previousConfigHome = process.env.XDG_CONFIG_HOME;
+    configHome = mkdtempSync(join(tmpdir(), "secstant-guidance-store-"));
+    process.env.XDG_CONFIG_HOME = configHome;
+  });
+
+  afterEach(() => {
+    if (previousConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = previousConfigHome;
+    rmSync(configHome, { recursive: true, force: true });
+  });
+
+  const entry = () => JSON.parse(readFileSync(join(configHome, "secstant", "jobs.json"), "utf-8"))[baseUrl][0];
+
+  test("a pending estimate stores the guidance and its file", () => {
+    rememberEstimate(baseUrl, id, job, "/work/guidance.md");
+    expect(entry()).toMatchObject({ id, state: "pending", guidance: "The owner key is trusted.", guidanceFile: "/work/guidance.md" });
+  });
+
+  test("an estimate without guidance stores neither field", () => {
+    rememberEstimate(baseUrl, id, { ...job, guidance: null }, "/work/blank.md");
+    expect(entry()).not.toHaveProperty("guidance");
+    expect(entry()).not.toHaveProperty("guidanceFile");
+  });
+
+  test("using the estimate drops the guidance and its file", () => {
+    rememberEstimate(baseUrl, id, job, "/work/guidance.md");
+    markEstimateUsed(baseUrl, id, "scan_dddddddd-1111-2222-3333-444444444444");
+    expect(entry()).toMatchObject({ id, state: "used" });
+    expect(entry()).not.toHaveProperty("guidance");
+    expect(entry()).not.toHaveProperty("guidanceFile");
+  });
+
+  test("cancelling the estimate drops the guidance and its file", () => {
+    rememberEstimate(baseUrl, id, job, "/work/guidance.md");
+    expect(cancelPendingEstimate(baseUrl, id)).toEqual({ id, cancelled: true });
+    expect(entry()).toMatchObject({ id, state: "cancelled" });
+    expect(entry()).not.toHaveProperty("guidance");
+    expect(entry()).not.toHaveProperty("guidanceFile");
+  });
 });
