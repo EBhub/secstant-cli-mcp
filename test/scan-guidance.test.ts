@@ -676,6 +676,20 @@ describe.skipIf(process.platform === "win32")("CLI guidance", () => {
     expect(stderr.join("\n")).not.toContain(marker);
   });
 
+  test("a guidance file far over the limit, or a device, is refused without reading it whole", async () => {
+    const large = guidanceFile("large.md", "x".repeat(20000));
+    const cases: [string, string][] = [
+      [large, "the guidance file " + large + " is 20000 bytes and at most 16384 are accepted, shorten it"],
+      ["/dev/zero", "the guidance file /dev/zero is more than 16384 bytes and at most 16384 are accepted, shorten it"],
+    ];
+    for (const [file, message] of cases) {
+      const refused = await result(cli.run(["scan", "start", repo, "--guidance-file", file]));
+      expect(refused.exit).toBe(2);
+      expect(refused.stderr).toContain("error: " + message + "\n");
+    }
+    expect(requests).toBe(0);
+  });
+
   test("an unreadable or invalid guidance file stops estimate create and scan start before any request", async () => {
     const cases: [string, string][] = [
       [join(home, "missing.md"), "cannot read the guidance file " + join(home, "missing.md") + ": it does not exist"],

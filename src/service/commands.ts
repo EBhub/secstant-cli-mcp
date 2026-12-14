@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { resolve } from "node:path";
 import { ToolError, UsageError, annotated, errorBody, errorText } from "../kernel/errors";
 import { cliVersion, type CommandGroup, type CommandInput, type CommandSpec, type OptionSpecs } from "../kernel/framework";
@@ -47,6 +47,7 @@ import {
 import { invalid, repositoryLabel } from "./github";
 import {
   ESTIMATE_TYPICAL_SECONDS,
+  MAX_GUIDANCE_BYTES,
   WAIT_OUTAGE_LIMIT_MS,
   cancelPendingEstimate,
   estimateReasonText,
@@ -290,12 +291,29 @@ function readGuidanceFile(input: CommandInput): Guidance | undefined {
   const given = input.string("guidance-file");
   if (given === undefined) return undefined;
   const path = resolve(given);
-  let bytes: Uint8Array;
+  // Read at most a few bytes past the limit, so a huge file, a device or an endless pipe is refused instead of read whole.
+  const cap = MAX_GUIDANCE_BYTES + 4;
+  const buffer = Buffer.alloc(cap + 1);
+  let length = 0;
+  let size: number | null = null;
   try {
-    bytes = readFileSync(path);
+    const fd = openSync(path, "r");
+    try {
+      for (let read = -1; read !== 0 && length <= cap; length += read) read = readSync(fd, buffer, length, buffer.length - length, null);
+      if (length > cap) {
+        const stats = fstatSync(fd);
+        size = stats.isFile() ? stats.size : null;
+      }
+    } finally {
+      closeSync(fd);
+    }
   } catch (error) {
     throw invalid(`cannot read the guidance file ${path}: ${unreadableReason(error)}`);
   }
+  if (length > cap) {
+    throw invalid(`the guidance file ${path} is ${size === null ? "more than " + MAX_GUIDANCE_BYTES : size} bytes and at most ${MAX_GUIDANCE_BYTES} are accepted, shorten it`);
+  }
+  const bytes = buffer.subarray(0, length);
   let decoded: string;
   try {
     decoded = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
