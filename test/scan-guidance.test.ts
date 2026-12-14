@@ -317,6 +317,40 @@ describe("MCP guidance", () => {
     expect((await call("estimate_create", { ...target, guidance })).scan_arguments.guidance).toBe(guidance);
   });
 
+  test("the guidance text never reaches stderr, the console or an error message", async () => {
+    const marker = "guidance-marker-7f3c";
+    const secret = `The ${marker} role is trusted.`;
+    const written: string[] = [];
+    const stderr = spyOn(process.stderr, "write").mockImplementation((chunk: string | Uint8Array) => {
+      written.push(String(chunk));
+      return true;
+    });
+    const consoles = (["log", "info", "warn", "error", "debug"] as const).map((name) =>
+      spyOn(console, name).mockImplementation((...args: unknown[]) => {
+        written.push(args.map(String).join(" "));
+      }),
+    );
+    const messages: string[] = [];
+    try {
+      const quote = await call("estimate_create", { ...target, guidance: secret });
+      messages.push((await failure("estimate_create", { repository: "acme/example" })).message);
+      loseReceipt = true;
+      const unknown = await failure("scan_start", quote.scan_arguments);
+      messages.push(unknown.message);
+      loseReceipt = false;
+      await call("scan_start", unknown.scan_arguments);
+      messages.push((await failure("scan_start", { ...target, guidance: marker + "x".repeat(MAX_GUIDANCE_BYTES) })).message);
+      messages.push((await failure("scan_start", { ...target, guidance: marker + "\u0000" })).message);
+    } finally {
+      stderr.mockRestore();
+      for (const spy of consoles) spy.mockRestore();
+    }
+    expect(scanBodies.map((body) => body.options.documentation)).toEqual([secret, secret]);
+    expect(messages).toHaveLength(4);
+    expect(messages.join("\n")).not.toContain(marker);
+    expect(written.join("\n")).not.toContain(marker);
+  });
+
   for (const tool of ["estimate_create", "scan_start"]) {
     test(`${tool} refuses oversized or NUL guidance before any request`, async () => {
       const oversized = "secret-marker " + "é".repeat(8192);
@@ -448,8 +482,13 @@ describe.skipIf(process.platform === "win32")("CLI guidance", () => {
     rmSync(home, { recursive: true, force: true });
   });
 
-  async function result(child: ReturnType<typeof cli.run>) {
+  async function streams(child: ReturnType<typeof cli.run>) {
     const [stdout, stderr, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    return { stdout, stderr, exit };
+  }
+
+  async function result(child: ReturnType<typeof cli.run>) {
+    const { stdout, stderr, exit } = await streams(child);
     return { result: stdout.trim() ? JSON.parse(stdout) : null, stderr, exit };
   }
 
@@ -582,6 +621,29 @@ describe.skipIf(process.platform === "win32")("CLI guidance", () => {
     expect(scanBodies).toEqual([]);
     expect((await result(cli.run(["estimate", "cancel", estimateId, "--json"]))).result).toEqual({ estimate_id: estimateId, cancelled: true });
     expect((await result(cli.run(["estimate", "create", repo, "--deep-estimate", "--json"]))).exit).toBe(0);
+  });
+
+  test("the guidance text never reaches the CLI's stderr", async () => {
+    const marker = "guidance-marker-7f3c";
+    const secret = `The ${marker} role is trusted.\n`;
+    const file = guidanceFile("secret.md", secret);
+    const stderr: string[] = [];
+    stderr.push((await streams(cli.run(["estimate", "create", repo, "--deep-estimate", "--guidance-file", file]))).stderr);
+    const json = await result(cli.run(["estimate", "show", estimateId, "--json"]));
+    stderr.push(json.stderr, (await streams(cli.run(["estimate", "show", estimateId]))).stderr);
+    stderr.push((await streams(cli.run(["estimate", "create", repo, "--scope=lib", "--deep-estimate"]))).stderr);
+    failScans = 1;
+    const lost = await streams(cli.runPrinted(json.result.scan_command, false));
+    stderr.push(lost.stderr);
+    const retry = lost.stderr.split("Retry with: ")[1].split("\n")[0];
+    const recovered = await streams(cli.runPrinted(retry + " --wait", false));
+    expect(recovered.exit).toBe(0);
+    stderr.push(recovered.stderr);
+    stderr.push((await streams(cli.run(["scan", "start", repo, "--guidance-file", guidanceFile("big.md", marker + "x".repeat(MAX_GUIDANCE_BYTES))]))).stderr);
+    stderr.push((await streams(cli.run(["scan", "start", repo, "--guidance-file", guidanceFile("nul.md", marker + "\u0000")]))).stderr);
+    expect(scanBodies.map((body) => body.options.documentation)).toEqual([secret, secret]);
+    expect(stderr.join("\n")).toContain("Retry with:");
+    expect(stderr.join("\n")).not.toContain(marker);
   });
 
   test("an unreadable or invalid guidance file stops estimate create and scan start before any request", async () => {
