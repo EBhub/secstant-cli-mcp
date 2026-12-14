@@ -50,6 +50,7 @@ import {
   WAIT_OUTAGE_LIMIT_MS,
   cancelPendingEstimate,
   estimateReasonText,
+  estimateReference,
   estimateRequirement,
   findPendingEstimate,
   knownIdempotencyKey,
@@ -64,6 +65,7 @@ import {
   scanSeconds,
   scanSettled,
   shortId,
+  storedGuidance,
   submitEstimate,
   submitScan,
   validateGuidance,
@@ -271,9 +273,9 @@ const statusCommands: CommandSpec<ServiceContext>[] = [
   },
 ];
 
-interface GuidanceFile {
+interface Guidance {
   text: string;
-  path: string;
+  path?: string;
 }
 
 function unreadableReason(error: unknown): string {
@@ -284,7 +286,7 @@ function unreadableReason(error: unknown): string {
   return code ?? (error instanceof Error ? error.message : String(error));
 }
 
-function readGuidanceFile(input: CommandInput): GuidanceFile | undefined {
+function readGuidanceFile(input: CommandInput): Guidance | undefined {
   const given = input.string("guidance-file");
   if (given === undefined) return undefined;
   const path = resolve(given);
@@ -304,7 +306,17 @@ function readGuidanceFile(input: CommandInput): GuidanceFile | undefined {
   return text === undefined ? undefined : { text, path };
 }
 
-export function jobInput(input: CommandInput, remembered: RememberedJob | null = null, guidance?: GuidanceFile): JobInput {
+function cancelCommand(baseUrl: string, id: string): string {
+  return ["secstant", "estimate", "cancel", id, "--service", baseUrl].map(commandArgument).join(" ");
+}
+
+function rememberedGuidance(baseUrl: string, remembered: RememberedJob): Guidance | undefined {
+  const reference = estimateReference(baseUrl, remembered.id) ?? shortId(remembered.id);
+  const text = storedGuidance(remembered, reference, cancelCommand(baseUrl, remembered.id));
+  return text === undefined ? undefined : { text, path: remembered.guidanceFile };
+}
+
+export function jobInput(input: CommandInput, remembered: RememberedJob | null = null, guidance?: Guidance): JobInput {
   if (input.has("base") && input.flag("base-last-scan")) throw new UsageError("give either --base or --base-last-scan, not both");
   const token = input.string("token") ?? process.env.SECSTANT_GITHUB_TOKEN;
   if (input.positionals[0] === undefined && remembered) {
@@ -354,14 +366,18 @@ function jobLabel(job: ResolvedJob): string {
 }
 
 function scanCommand(baseUrl: string, job: ResolvedJob | (RememberedJob & { accountId: string }), estimateId?: string, idempotencyKey?: string, guidanceFile?: string): string {
-  const repository = typeof job.repository === "string" ? job.repository : repositoryLabel(job.repository);
-  const args = ["secstant", "scan", "start", repository, "--ref", job.commitSha];
-  if (job.baseSha) args.push("--base", job.baseSha);
-  for (const path of job.scope) args.push(`--scope=${path}`);
-  if (guidanceFile) args.push("--guidance-file", guidanceFile);
+  const args = ["secstant", "scan", "start"];
+  // Guidance stored without its file (an estimate made through MCP) reaches the scan only through --estimate alone.
+  const targetFromEstimate = Boolean(job.guidance) && !guidanceFile && estimateId !== undefined;
+  if (!targetFromEstimate) {
+    args.push(typeof job.repository === "string" ? job.repository : repositoryLabel(job.repository), "--ref", job.commitSha);
+    if (job.baseSha) args.push("--base", job.baseSha);
+    for (const path of job.scope) args.push(`--scope=${path}`);
+    if (guidanceFile) args.push("--guidance-file", guidanceFile);
+  }
   const accountId = "account" in job ? job.account.company.id : job.accountId;
   args.push("--account-id", accountId);
-  if (job.teamId) args.push("--team", job.teamId);
+  if (job.teamId && !targetFromEstimate) args.push("--team", job.teamId);
   args.push("--pin-team");
   if (estimateId) args.push("--estimate", estimateId);
   if (idempotencyKey) args.push("--idempotency-key", idempotencyKey, "--recover");
@@ -522,10 +538,10 @@ async function preflight(service: ServiceClient, accountId: string, options: { e
   if (options.idempotencyKey && knownIdempotencyKey(service.baseUrl, options.idempotencyKey)) return;
   const pending = await findPendingEstimate(service, options.estimateId);
   if (!pending) return;
-  const serviceArgs = ["--service", service.baseUrl];
   const quote = pending.remembered;
-  const start = scanCommand(service.baseUrl, { ...quote, accountId: quote.scanAttempt?.accountId ?? quote.accountId ?? accountId }, quote.id, quote.scanAttempt?.key);
-  const cancel = ["secstant", "estimate", "cancel", quote.id, ...serviceArgs].map(commandArgument).join(" ");
+  storedGuidance(quote, pending.reference, cancelCommand(service.baseUrl, quote.id));
+  const start = scanCommand(service.baseUrl, { ...quote, accountId: quote.scanAttempt?.accountId ?? quote.accountId ?? accountId }, quote.id, quote.scanAttempt?.key, quote.guidanceFile);
+  const cancel = cancelCommand(service.baseUrl, quote.id);
   throw new ToolError("pending_estimate", `estimate ${pending.reference} is pending, start its scan: ${start}, or cancel it: ${cancel}`, null, {
     estimate_id: pending.remembered.id,
     estimate_status: pending.status,
@@ -633,7 +649,7 @@ const estimateCommands: CommandSpec<ServiceContext>[] = [
       let next: string | null = null;
       if (estimate.status === "completed" && remembered) {
         const accountId = remembered.accountId ?? owner?.account.company.id;
-        if (accountId?.trim()) next = scanCommand(service.baseUrl, { ...remembered, accountId }, id, remembered.scanAttempt?.key);
+        if (accountId?.trim()) next = scanCommand(service.baseUrl, { ...remembered, accountId }, id, remembered.scanAttempt?.key, remembered.guidanceFile);
       }
       context.output({ ...estimate, description: latest?.description ?? null, created_date: latest?.created_date ?? null, scan_command: next }, () =>
         [
@@ -737,7 +753,7 @@ const scanCommands: CommandSpec<ServiceContext>[] = [
     usage: "[repository]",
     details: [
       "Charged to the account's credits. Asks for no confirmation.",
-      "With --estimate alone, the scan uses the repository, commit, base, scope and team of that estimate.",
+      "With --estimate alone, the scan uses the repository, commit, base, scope, team and guidance of that estimate. --guidance-file replaces the guidance.",
       "While an estimate created on this computer is pending, only its own scan starts. `estimate cancel` clears it.",
       "Without --estimate, an estimate is created first when the service requires one. The command prints its cost, then submits the scan.",
       "If the outcome is unknown after sending, run the complete printed recovery command with the original account and key.",
@@ -753,7 +769,7 @@ const scanCommands: CommandSpec<ServiceContext>[] = [
     },
     positionals: { min: 0, max: 1 },
     async run(context, input) {
-      const guidance = readGuidanceFile(input);
+      const fromFile = readGuidanceFile(input);
       await requireMinimumVersion(cliVersion());
       const recover = input.flag("recover");
       const expectedAccountId = input.string("account-id");
@@ -769,6 +785,7 @@ const scanCommands: CommandSpec<ServiceContext>[] = [
         );
       }
       const useRememberedTarget = input.positionals[0] === undefined;
+      const guidance = fromFile ?? (useRememberedTarget && remembered ? rememberedGuidance(client.baseUrl, remembered) : undefined);
       if (remembered?.accountId && expectedAccountId !== undefined && remembered.accountId !== expectedAccountId) {
         throw new ToolError("account_mismatch", "The specified account differs from the account that created this estimate.");
       }

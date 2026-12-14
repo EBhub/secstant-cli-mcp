@@ -500,6 +500,90 @@ describe.skipIf(process.platform === "win32")("CLI guidance", () => {
     }
   });
 
+  function jobsFile(): string {
+    return join(home, "config", "secstant", "jobs.json");
+  }
+
+  function rememberMcpEstimate(guidance: string) {
+    const previous = process.env.XDG_CONFIG_HOME;
+    process.env.XDG_CONFIG_HOME = join(home, "config");
+    try {
+      rememberEstimate(server.url.origin, estimateId, {
+        repository: { url: "https://github.com/acme/example", key: "acme/example" },
+        commitSha: commit,
+        refName: null,
+        baseSha: null,
+        baseScanId: null,
+        scope: ["src"],
+        teamId: null,
+        token: undefined,
+        account: { company: { id: "account-a", name: "Acme" } },
+        guidance,
+      } as unknown as ResolvedJob);
+    } finally {
+      if (previous === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = previous;
+    }
+  }
+
+  test("commands printed for a pending estimate name its guidance file, and --estimate alone sends the stored guidance", async () => {
+    const file = guidanceFile();
+    expect((await result(cli.run(["estimate", "create", repo, "--deep-estimate", "--guidance-file", file, "--json"]))).exit).toBe(0);
+    const shown = await result(cli.run(["estimate", "show", estimateId, "--json"]));
+    expect(shown.result.scan_command).toContain(" --guidance-file " + file + " ");
+    const blocked = await result(cli.run(["estimate", "create", repo, "--scope=lib", "--deep-estimate", "--json"]));
+    expect(blocked.result.code).toBe("pending_estimate");
+    expect(blocked.result.scan_command).toContain(" --guidance-file " + file + " ");
+    writeFileSync(file, "edited after the estimate");
+    const started = await result(cli.run(["scan", "start", "--estimate", estimateId, "--json"]));
+    expect(started.exit).toBe(0);
+    expect(scanBodies.map((body) => body.options.documentation)).toEqual([text]);
+  });
+
+  test("--estimate alone with --guidance-file sends the file instead of the stored guidance", async () => {
+    const file = guidanceFile();
+    expect((await result(cli.run(["estimate", "create", repo, "--deep-estimate", "--guidance-file", file, "--json"]))).exit).toBe(0);
+    const other = guidanceFile("other.md", "Only the vault is in scope.");
+    const started = await result(cli.run(["scan", "start", "--estimate", estimateId, "--guidance-file", other, "--json"]));
+    expect(started.exit).toBe(0);
+    expect(scanBodies.map((body) => body.options.documentation)).toEqual(["Only the vault is in scope."]);
+  });
+
+  test("an estimate made through MCP with guidance gets a printed command that takes it from the estimate, and its retry recovers the scan", async () => {
+    rememberMcpEstimate(text);
+    const blocked = await result(cli.run(["estimate", "create", repo, "--scope=lib", "--deep-estimate", "--json"]));
+    expect(blocked.result.code).toBe("pending_estimate");
+    const command: string = blocked.result.scan_command;
+    expect(command).toStartWith("secstant scan start --account-id account-a --pin-team --estimate " + estimateId + " --service ");
+    failScans = 1;
+    const first = await result(cli.runPrinted(command));
+    expect(first.result.code).toBe("submission_unknown");
+    const retry: string = first.result.error.split("Retry with: ")[1];
+    expect(retry).toStartWith("secstant scan start --account-id account-a --pin-team --estimate " + estimateId + " --idempotency-key ");
+    expect(retry).toContain(" --recover ");
+    const recovered = await result(cli.runPrinted(retry));
+    expect(recovered.exit).toBe(0);
+    expect(recovered.result).toMatchObject({ replayed: true });
+    expect(scanBodies.map((body) => body.options.documentation)).toEqual([text, text]);
+    expect(scanBodies[0]).toMatchObject({ scope: { repositories: [{ commit_sha: commit, files: [{ path: "src" }] }] } });
+  });
+
+  test("invalid stored guidance names the pending estimate and how to clear it, and estimate cancel clears it", async () => {
+    rememberMcpEstimate(text);
+    const stored = JSON.parse(readFileSync(jobsFile(), "utf-8"));
+    stored[server.url.origin][0].guidance = "secret-marker " + "x".repeat(MAX_GUIDANCE_BYTES);
+    writeFileSync(jobsFile(), JSON.stringify(stored));
+    const message = `error: the guidance stored with pending estimate eeeeeeee on this computer is not valid, clear the estimate: secstant estimate cancel ${estimateId} --service ${server.url.origin}\n`;
+    for (const command of [["scan", "start", "--estimate", estimateId], ["estimate", "create", repo, "--deep-estimate"]]) {
+      const refused = await result(cli.run(command));
+      expect(refused.exit).toBe(2);
+      expect(refused.stderr).toContain(message);
+    }
+    expect(scanBodies).toEqual([]);
+    expect((await result(cli.run(["estimate", "cancel", estimateId, "--json"]))).result).toEqual({ estimate_id: estimateId, cancelled: true });
+    expect((await result(cli.run(["estimate", "create", repo, "--deep-estimate", "--json"]))).exit).toBe(0);
+  });
+
   test("an unreadable or invalid guidance file stops estimate create and scan start before any request", async () => {
     const cases: [string, string][] = [
       [join(home, "missing.md"), "cannot read the guidance file " + join(home, "missing.md") + ": it does not exist"],
