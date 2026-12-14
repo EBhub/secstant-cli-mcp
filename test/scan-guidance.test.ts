@@ -11,7 +11,7 @@ import { CommandInput } from "../src/kernel/framework";
 import { HttpTransport } from "../src/kernel/http";
 import { ServiceClient } from "../src/service/api";
 import { ServiceContext } from "../src/service/context";
-import { MAX_GUIDANCE_BYTES, buildJobRequest, cancelPendingEstimate, markEstimateUsed, rememberEstimate, storedGuidance, validateGuidance, type ResolvedJob } from "../src/service/jobs";
+import { MAX_GUIDANCE_BYTES, buildJobRequest, cancelPendingEstimate, markEstimateUsed, recallEstimate, rememberEstimate, rememberScan, storedGuidance, validateGuidance, type ResolvedJob } from "../src/service/jobs";
 import { SERVICE_MCP_INSTRUCTIONS, ServiceSession, registerServiceTools } from "../src/service/mcp";
 import { fixtureCli } from "./fixtures/cli";
 
@@ -300,6 +300,25 @@ describe("MCP guidance", () => {
     expect(storedEntries()[0]).not.toHaveProperty("guidance");
   });
 
+  test("after a lost scan request, the pending_estimate error resends the guidance that request sent, not the estimate's", async () => {
+    for (const sent of ["Only the vault is in scope.", undefined]) {
+      rmSync(join(configHome, "secstant", "jobs.json"), { force: true });
+      scanBodies = [];
+      const quote = await call("estimate_create", { ...target, guidance });
+      const { guidance: _estimated, ...prepared } = quote.scan_arguments;
+      loseReceipt = true;
+      const unknown = await failure("scan_start", sent === undefined ? prepared : { ...prepared, guidance: sent });
+      expect(unknown.code).toBe("submission_unknown");
+      loseReceipt = false;
+      const pending = await failure("estimate_create", { repository: "acme/example" });
+      expect(pending.code).toBe("pending_estimate");
+      expect(pending.scan_arguments.idempotency_key).toBe(unknown.idempotency_key);
+      expect(pending.scan_arguments.guidance).toBe(sent);
+      expect(await call("scan_start", pending.scan_arguments)).toMatchObject({ replayed: true });
+      expect(scanBodies.map((body) => body.options.documentation)).toEqual([sent, sent]);
+    }
+  });
+
   test("invalid stored guidance names the pending estimate and how to clear it, and cancelling clears it", async () => {
     await call("estimate_create", { ...target, guidance });
     const path = join(configHome, "secstant", "jobs.json");
@@ -428,6 +447,26 @@ describe("stored estimate guidance", () => {
     });
   }
 
+  test("guidance an older client left on a closed estimate is ignored when read and removed by the next write", () => {
+    rememberEstimate(baseUrl, id, job, "/work/guidance.md");
+    const path = join(configHome, "secstant", "jobs.json");
+    const stored = JSON.parse(readFileSync(path, "utf-8"));
+    stored[baseUrl][0].state = "cancelled";
+    stored[baseUrl][0].scanAttempt = { key: "k", accountId: "account-a", guidance: "Sent with the lost attempt." };
+    stored["https://other.invalid"] = [{ ...stored[baseUrl][0], guidance: "Kept by another service's entry." }];
+    writeFileSync(path, JSON.stringify(stored));
+    const recalled = recallEstimate(baseUrl, id);
+    expect(recalled).toMatchObject({ id, state: "cancelled", guidanceCleared: true });
+    expect(recalled).not.toHaveProperty("guidance");
+    expect(recalled).not.toHaveProperty("guidanceFile");
+    rememberScan(baseUrl, "scan_dddddddd-1111-2222-3333-444444444444", { ...job, guidance: null }, {});
+    const written = readFileSync(path, "utf-8");
+    for (const leftover of ["The owner key is trusted.", "/work/guidance.md", "Sent with the lost attempt.", "Kept by another service's entry."]) {
+      expect(written).not.toContain(leftover);
+    }
+    expect(JSON.parse(written)[baseUrl].find((other: { id: string }) => other.id === id)).toMatchObject({ state: "cancelled", scanAttempt: { key: "k" }, guidanceCleared: true });
+  });
+
   test("cancelling the estimate drops the guidance and its file", () => {
     rememberEstimate(baseUrl, id, job, "/work/guidance.md");
     expect(cancelPendingEstimate(baseUrl, id)).toEqual({ id, cancelled: true });
@@ -448,6 +487,7 @@ describe.skipIf(process.platform === "win32")("CLI guidance", () => {
   let requests: number;
   let requiresEstimate: boolean;
   let failScans: number;
+  let refuseScans: number;
   let estimateBodies: { options: Record<string, unknown> }[];
   let scanBodies: { options: Record<string, unknown> }[];
   let accepted: Set<string>;
@@ -457,6 +497,7 @@ describe.skipIf(process.platform === "win32")("CLI guidance", () => {
     requests = 0;
     requiresEstimate = false;
     failScans = 0;
+    refuseScans = 0;
     estimateBodies = [];
     scanBodies = [];
     accepted = new Set();
@@ -476,6 +517,10 @@ describe.skipIf(process.platform === "win32")("CLI guidance", () => {
         if (path.endsWith("/scans") && request.method === "POST") {
           const key = request.headers.get("Idempotency-Key")!;
           scanBodies.push(await request.json());
+          if (refuseScans > 0) {
+            refuseScans--;
+            return Response.json({ code: "insufficient_credits", message: "Not enough credits." }, { status: 402 });
+          }
           const replayed = accepted.has(key);
           accepted.add(key);
           if (failScans > 0) {
@@ -634,6 +679,81 @@ describe.skipIf(process.platform === "win32")("CLI guidance", () => {
     for (const body of scanBodies) expect(body.options).not.toHaveProperty("documentation");
   });
 
+  test("after a lost scan request, the commands printed for its estimate resend the guidance that request sent", async () => {
+    const file = guidanceFile();
+    expect((await result(cli.run(["estimate", "create", repo, "--deep-estimate", "--guidance-file", file, "--json"]))).exit).toBe(0);
+    const other = guidanceFile("other.md", "Only the vault is in scope.");
+    failScans = 1;
+    const first = await result(cli.run(["scan", "start", "--estimate", estimateId, "--guidance-file", other, "--json"]));
+    expect(first.result.code).toBe("submission_unknown");
+    const shown = await result(cli.run(["estimate", "show", estimateId, "--json"]));
+    const blocked = await result(cli.run(["estimate", "create", repo, "--scope=lib", "--deep-estimate", "--json"]));
+    expect(blocked.result.code).toBe("pending_estimate");
+    for (const command of [shown.result.scan_command, blocked.result.scan_command]) {
+      expect(command).toStartWith("secstant scan start --account-id account-a --pin-team --estimate " + estimateId + " --idempotency-key ");
+      expect(command).not.toContain("--guidance-file");
+    }
+    writeFileSync(other, "edited after the lost request");
+    const recovered = await result(cli.runPrinted(blocked.result.scan_command));
+    expect(recovered.exit).toBe(0);
+    expect(recovered.result).toMatchObject({ replayed: true });
+    expect(scanBodies.map((body) => body.options.documentation)).toEqual(["Only the vault is in scope.", "Only the vault is in scope."]);
+  });
+
+  test("after a lost scan request that sent no guidance, the recovery printed for its estimate sends none", async () => {
+    const file = guidanceFile();
+    expect((await result(cli.run(["estimate", "create", repo, "--deep-estimate", "--guidance-file", file, "--json"]))).exit).toBe(0);
+    failScans = 1;
+    const first = await result(cli.run(["scan", "start", "--estimate", estimateId, "--guidance-file", guidanceFile("blank.md", " \n"), "--json"]));
+    expect(first.result.code).toBe("submission_unknown");
+    const blocked = await result(cli.run(["estimate", "create", repo, "--scope=lib", "--deep-estimate", "--json"]));
+    expect(blocked.result.code).toBe("pending_estimate");
+    expect(blocked.result.scan_command).not.toContain("--guidance-file");
+    const recovered = await result(cli.runPrinted(blocked.result.scan_command));
+    expect(recovered.exit).toBe(0);
+    expect(recovered.result).toMatchObject({ replayed: true });
+    expect(scanBodies).toHaveLength(2);
+    for (const body of scanBodies) expect(body.options).not.toHaveProperty("documentation");
+  });
+
+  test("a scan request the service refuses leaves the estimate's own guidance and file in place", async () => {
+    const file = guidanceFile();
+    expect((await result(cli.run(["estimate", "create", repo, "--deep-estimate", "--guidance-file", file, "--json"]))).exit).toBe(0);
+    refuseScans = 1;
+    const refused = await result(cli.run(["scan", "start", "--estimate", estimateId, "--guidance-file", guidanceFile("other.md", "Only the vault is in scope."), "--json"]));
+    expect(refused.exit).not.toBe(0);
+    expect(refused.result.code).not.toBe("submission_unknown");
+    const shown = await result(cli.run(["estimate", "show", estimateId, "--json"]));
+    expect(shown.result.scan_command).toContain(" --guidance-file " + file + " ");
+    expect(shown.result.scan_command).not.toContain("--idempotency-key");
+    const started = await result(cli.run(["scan", "start", "--estimate", estimateId, "--json"]));
+    expect(started.exit).toBe(0);
+    expect(scanBodies.map((body) => body.options.documentation)).toEqual(["Only the vault is in scope.", text]);
+  });
+
+  test("the retry of --estimate alone is refused once the estimate is cancelled and its guidance cleared, instead of sending none", async () => {
+    const file = guidanceFile();
+    expect((await result(cli.run(["estimate", "create", repo, "--deep-estimate", "--guidance-file", file, "--json"]))).exit).toBe(0);
+    failScans = 1;
+    const first = await result(cli.run(["scan", "start", "--estimate", estimateId, "--json"]));
+    expect(first.result.code).toBe("submission_unknown");
+    const retry: string = first.result.error.split("Retry with: ")[1];
+    expect((await result(cli.run(["estimate", "cancel", estimateId, "--json"]))).result).toEqual({ estimate_id: estimateId, cancelled: true });
+    expect((await result(cli.run(["estimate", "show", estimateId, "--json"]))).result.scan_command).toBeNull();
+    const refused = await result(cli.runPrinted(retry));
+    expect(refused.exit).toBe(2);
+    expect(refused.result.code).toBe("invalid_argument");
+    expect(refused.result.error).toBe("estimate eeeeeeee was cancelled on this computer and its stored guidance was cleared, give --guidance-file <path> to send guidance, or an empty file to send none");
+    expect(scanBodies).toHaveLength(1);
+    const withGuidance = await result(cli.runPrinted(retry + " --guidance-file " + file));
+    expect(withGuidance.exit).toBe(0);
+    expect(withGuidance.result).toMatchObject({ replayed: true });
+    const withNone = await result(cli.runPrinted(retry + " --guidance-file " + guidanceFile("empty.md", "")));
+    expect(withNone.exit).toBe(0);
+    expect(withNone.result).toMatchObject({ replayed: true });
+    expect(scanBodies.map((body) => body.options.documentation)).toEqual([text, text, undefined]);
+  });
+
   test("an estimate made through MCP with guidance gets a printed command that takes it from the estimate, and its retry recovers the scan", async () => {
     rememberMcpEstimate(text);
     const blocked = await result(cli.run(["estimate", "create", repo, "--scope=lib", "--deep-estimate", "--json"]));
@@ -692,16 +812,25 @@ describe.skipIf(process.platform === "win32")("CLI guidance", () => {
     expect(stderr.join("\n")).not.toContain(marker);
   });
 
-  test("a guidance file far over the limit, or a device, is refused without reading it whole", async () => {
+  test("a guidance file far over the limit, or one that is not a regular file, is refused without reading it whole", async () => {
     const large = guidanceFile("large.md", "x".repeat(20000));
+    const pipe = join(home, "pipe.md");
+    expect(Bun.spawnSync(["mkfifo", pipe]).exitCode).toBe(0);
     const cases: [string, string][] = [
       [large, "the guidance file " + large + " is 20000 bytes and at most 16384 are accepted, shorten it"],
-      ["/dev/zero", "the guidance file /dev/zero is more than 16384 bytes and at most 16384 are accepted, shorten it"],
+      ["/dev/zero", "cannot read the guidance file /dev/zero: it is not a regular file"],
+      ["/dev/null", "cannot read the guidance file /dev/null: it is not a regular file"],
+      [pipe, "cannot read the guidance file " + pipe + ": it is not a regular file"],
     ];
-    for (const [file, message] of cases) {
-      const refused = await result(cli.run(["scan", "start", repo, "--guidance-file", file]));
-      expect(refused.exit).toBe(2);
-      expect(refused.stderr).toContain("error: " + message + "\n");
+    for (const command of [["estimate", "create", repo, "--deep-estimate"], ["scan", "start", repo]]) {
+      for (const [file, message] of cases) {
+        const refused = await result(cli.run([...command, "--guidance-file", file]));
+        expect(refused.exit).toBe(2);
+        expect(refused.stderr).toContain("error: " + message + "\n");
+      }
+      const redirected = await streams(cli.runPrinted(["secstant", ...command, "--guidance-file", "/dev/stdin"].join(" ") + " < " + guidanceFile(), false));
+      expect(redirected.exit).toBe(2);
+      expect(redirected.stderr).toContain("error: cannot read the guidance file /dev/stdin: it is not a regular file\n");
     }
     expect(requests).toBe(0);
   });

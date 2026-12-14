@@ -343,9 +343,10 @@ export interface RememberedJob {
   estimatedCredits?: number | null;
   state?: EstimateState;
   scanId?: string;
-  scanAttempt?: { key: string; accountId: string };
+  scanAttempt?: { key: string; accountId: string; guidance?: string };
   guidance?: string;
   guidanceFile?: string;
+  guidanceCleared?: true;
 }
 
 type EstimateState = "pending" | "used" | "cancelled" | "closed";
@@ -395,6 +396,9 @@ function updateJobsFile(change: (all: Record<string, unknown>) => void): boolean
       all = {};
     }
     change(all);
+    for (const [service, entries] of Object.entries(all)) {
+      if (Array.isArray(entries)) all[service] = entries.map((entry) => (entry && typeof entry === "object" ? withoutClosedGuidance(entry) : entry));
+    }
     mkdirSync(configDir(), { recursive: true, mode: 0o700 });
     const partial = `${jobsPath()}.${process.pid}.tmp`;
     writeFileSync(partial, `${JSON.stringify(all, null, 2)}\n`, { mode: 0o600 });
@@ -403,6 +407,26 @@ function updateJobsFile(change: (all: Record<string, unknown>) => void): boolean
   } catch {
     return false;
   }
+}
+
+// Guidance is kept only while its estimate is pending. Every write also removes guidance an older client left on an estimate it closed.
+function withoutClosedGuidance(entry: RememberedJob): RememberedJob {
+  const attempt = entry.scanAttempt && typeof entry.scanAttempt === "object" ? entry.scanAttempt : undefined;
+  if (entry.state === "pending" || (entry.guidance === undefined && entry.guidanceFile === undefined && attempt?.guidance === undefined)) return entry;
+  const { guidance, guidanceFile, ...kept } = entry;
+  if (attempt) {
+    const { guidance: sent, ...rest } = attempt;
+    kept.scanAttempt = rest;
+  }
+  return { ...kept, guidanceCleared: true };
+}
+
+// A recorded attempt's key is resent with what that attempt sent, not with the estimate's guidance or file.
+function withAttemptGuidance(entry: RememberedJob): RememberedJob {
+  if (!entry.scanAttempt) return entry;
+  const { guidance, guidanceFile, ...kept } = entry;
+  const sent = entry.scanAttempt.guidance;
+  return sent === undefined ? kept : { ...kept, guidance: sent };
 }
 
 function writeJobs(baseUrl: string, change: (entries: RememberedJob[]) => RememberedJob[]): void {
@@ -429,7 +453,7 @@ export function rememberIdempotencyKey(baseUrl: string, key: string): void {
   storeScanAttempt(baseUrl, key);
 }
 
-function storeScanAttempt(baseUrl: string, key: string, estimateId?: string, accountId?: string, refused = false): boolean {
+function storeScanAttempt(baseUrl: string, key: string, estimateId?: string, accountId?: string, refused = false, guidance: string | null = null): boolean {
   return updateJobsFile((all) => {
     const stored = all[IDEMPOTENCY_KEYS];
     const byService = stored && typeof stored === "object" ? stored : {};
@@ -439,7 +463,7 @@ function storeScanAttempt(baseUrl: string, key: string, estimateId?: string, acc
     if (!estimateId || !Array.isArray(entries)) return;
     const entry = entries.find((job) => job?.id === estimateId && job.state === "pending");
     if (!entry) return;
-    if (!refused) entry.scanAttempt = { key, accountId };
+    if (!refused) entry.scanAttempt = { key, accountId, ...(guidance ? { guidance } : {}) };
     else if (entry.scanAttempt?.key === key) delete entry.scanAttempt;
   });
 }
@@ -463,8 +487,7 @@ function closeEstimate(baseUrl: string, id: string, state: EstimateState, scanId
   writeJobs(baseUrl, (entries) =>
     entries.map((entry) => {
       if (entry.id !== id || entry.state !== "pending") return entry;
-      const { guidance, guidanceFile, ...kept } = entry;
-      return { ...kept, state, ...(scanId ? { scanId } : {}) };
+      return { ...entry, state, ...(scanId ? { scanId } : {}) };
     }),
   );
 }
@@ -528,7 +551,7 @@ export async function findPendingEstimate(client: ServiceClient, except?: string
       closeEstimate(client.baseUrl, remembered.id, "closed");
       continue;
     }
-    return { remembered, reference: pendingReference(client.baseUrl, remembered.id), status: estimate.status };
+    return { remembered: withAttemptGuidance(remembered), reference: pendingReference(client.baseUrl, remembered.id), status: estimate.status };
   }
   return null;
 }
@@ -544,7 +567,8 @@ function matchEstimate(baseUrl: string, reference: string, named: string): Remem
 }
 
 export function recallEstimate(baseUrl: string, reference: string, named = `--estimate ${reference}`): RememberedJob | null {
-  const match = matchEstimate(baseUrl, reference, named);
+  const found = matchEstimate(baseUrl, reference, named);
+  const match = found && withAttemptGuidance(withoutClosedGuidance(found));
   if (
     !match || typeof match.repository !== "string" || !match.repository ||
     typeof match.commitSha !== "string" || !isObjectId(match.commitSha) ||
@@ -671,7 +695,7 @@ export async function submitScan(
     }
     wasKnown = previous?.key === idempotencyKey || knownIdempotencyKey(client.baseUrl, idempotencyKey);
     accountId = estimate ? job.account.company.id : undefined;
-    const saved = storeScanAttempt(client.baseUrl, idempotencyKey, estimateId, accountId);
+    const saved = storeScanAttempt(client.baseUrl, idempotencyKey, estimateId, accountId, false, job.guidance);
     if (!saved && estimate?.state === "pending") {
       throw new ToolError("config_write_failed", "Could not save the retry key for this estimate. The scan has not been sent.");
     }

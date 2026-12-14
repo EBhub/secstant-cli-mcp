@@ -1,4 +1,4 @@
-import { closeSync, existsSync, fstatSync, openSync, readSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readSync, rmSync, statSync, writeFileSync, writeSync, type Stats } from "node:fs";
 import { resolve } from "node:path";
 import { ToolError, UsageError, annotated, errorBody, errorText } from "../kernel/errors";
 import { errorMessageOf } from "../kernel/http";
@@ -308,7 +308,18 @@ function readGuidanceFile(input: CommandInput): Guidance | undefined {
   const given = input.string("guidance-file");
   if (given === undefined) return undefined;
   const path = resolve(given);
-  // A few bytes past the limit (room for a BOM) are enough to refuse a huge file, a device or a pipe without reading it whole.
+  // Stdin and other device paths can't be read again by a printed command, even when they stat as a redirected file.
+  if (/^\/(dev|proc)\//.test(path)) throw invalid(`cannot read the guidance file ${path}: it is not a regular file`);
+  let stats: Stats;
+  try {
+    stats = statSync(path);
+  } catch (error) {
+    throw invalid(`cannot read the guidance file ${path}: ${unreadableReason(error)}`);
+  }
+  if (stats.isDirectory()) throw invalid(`cannot read the guidance file ${path}: it is a directory`);
+  // Printed commands read the file again later, which a pipe, a terminal or a device can't do, and opening one can block.
+  if (!stats.isFile()) throw invalid(`cannot read the guidance file ${path}: it is not a regular file`);
+  // A few bytes past the limit (room for a BOM) are enough to refuse a huge file without reading it whole.
   const limit = MAX_GUIDANCE_BYTES + 5;
   let head: { bytes: Uint8Array; size: number | null };
   try {
@@ -670,7 +681,8 @@ const estimateCommands: CommandSpec<ServiceContext>[] = [
       const owner = remembered && !remembered.accountId ? await service.bindAccount().catch(() => null) : null;
       const estimate = withFailureAction(await settledEstimate(context, owner?.client ?? service, id, input.flag("wait")));
       let next: string | null = null;
-      if (estimate.status === "completed" && remembered) {
+      // A cancelled estimate whose guidance was cleared gets no command: it would silently start the scan without it.
+      if (estimate.status === "completed" && remembered && !(remembered.state === "cancelled" && remembered.guidanceCleared)) {
         const accountId = remembered.accountId ?? owner?.account.company.id;
         if (accountId?.trim()) next = scanCommand(service.baseUrl, { ...remembered, accountId }, id, remembered.scanAttempt?.key, remembered.guidanceFile);
       }
@@ -808,6 +820,9 @@ const scanCommands: CommandSpec<ServiceContext>[] = [
         );
       }
       const useRememberedTarget = input.positionals[0] === undefined;
+      if (useRememberedTarget && remembered?.state === "cancelled" && remembered.guidanceCleared && !input.has("guidance-file")) {
+        throw invalid(`estimate ${shortId(remembered.id)} was cancelled on this computer and its stored guidance was cleared, give --guidance-file <path> to send guidance, or an empty file to send none`);
+      }
       // A given file always wins, even a blank one: it means no guidance, not the estimate's.
       const guidance = input.has("guidance-file") ? fromFile : useRememberedTarget && remembered ? rememberedGuidance(client.baseUrl, remembered) : undefined;
       if (remembered?.accountId && expectedAccountId !== undefined && remembered.accountId !== expectedAccountId) {
