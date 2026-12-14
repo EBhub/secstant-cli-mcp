@@ -313,7 +313,8 @@ function cancelCommand(baseUrl: string, id: string): string {
 function rememberedGuidance(baseUrl: string, remembered: RememberedJob): Guidance | undefined {
   const reference = estimateReference(baseUrl, remembered.id) ?? shortId(remembered.id);
   const text = storedGuidance(remembered, reference, cancelCommand(baseUrl, remembered.id));
-  return text === undefined ? undefined : { text, path: remembered.guidanceFile };
+  // No path: the retry command must resend this stored text through --estimate alone, not re-read a file that may have changed.
+  return text === undefined ? undefined : { text };
 }
 
 export function jobInput(input: CommandInput, remembered: RememberedJob | null = null, guidance?: Guidance): JobInput {

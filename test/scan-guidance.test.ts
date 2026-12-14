@@ -593,6 +593,22 @@ describe.skipIf(process.platform === "win32")("CLI guidance", () => {
     expect(scanBodies.map((body) => body.options.documentation)).toEqual([text]);
   });
 
+  test("the retry of --estimate alone resends the stored guidance, not the file as it is now", async () => {
+    const file = guidanceFile();
+    expect((await result(cli.run(["estimate", "create", repo, "--deep-estimate", "--guidance-file", file, "--json"]))).exit).toBe(0);
+    rmSync(file);
+    failScans = 1;
+    const first = await result(cli.run(["scan", "start", "--estimate", estimateId, "--json"]));
+    expect(first.result.code).toBe("submission_unknown");
+    const retry: string = first.result.error.split("Retry with: ")[1];
+    expect(retry).toStartWith("secstant scan start --account-id account-a --pin-team --estimate " + estimateId + " --idempotency-key ");
+    expect(retry).not.toContain("--guidance-file");
+    const recovered = await result(cli.runPrinted(retry));
+    expect(recovered.exit).toBe(0);
+    expect(recovered.result).toMatchObject({ replayed: true });
+    expect(scanBodies.map((body) => body.options.documentation)).toEqual([text, text]);
+  });
+
   test("--estimate alone with --guidance-file sends the file instead of the stored guidance", async () => {
     const file = guidanceFile();
     expect((await result(cli.run(["estimate", "create", repo, "--deep-estimate", "--guidance-file", file, "--json"]))).exit).toBe(0);
