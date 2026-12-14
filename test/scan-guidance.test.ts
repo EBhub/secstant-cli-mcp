@@ -618,6 +618,22 @@ describe.skipIf(process.platform === "win32")("CLI guidance", () => {
     expect(scanBodies.map((body) => body.options.documentation)).toEqual(["Only the vault is in scope."]);
   });
 
+  test("--estimate alone with a blank --guidance-file sends no guidance, and its retry sends none either", async () => {
+    const file = guidanceFile();
+    expect((await result(cli.run(["estimate", "create", repo, "--deep-estimate", "--guidance-file", file, "--json"]))).exit).toBe(0);
+    const blank = guidanceFile("blank.md", " \n");
+    failScans = 1;
+    const first = await result(cli.run(["scan", "start", "--estimate", estimateId, "--guidance-file", blank, "--json"]));
+    expect(first.result.code).toBe("submission_unknown");
+    const retry: string = first.result.error.split("Retry with: ")[1];
+    expect(retry).not.toContain("--guidance-file");
+    const recovered = await result(cli.runPrinted(retry));
+    expect(recovered.exit).toBe(0);
+    expect(recovered.result).toMatchObject({ replayed: true });
+    expect(scanBodies).toHaveLength(2);
+    for (const body of scanBodies) expect(body.options).not.toHaveProperty("documentation");
+  });
+
   test("an estimate made through MCP with guidance gets a printed command that takes it from the estimate, and its retry recovers the scan", async () => {
     rememberMcpEstimate(text);
     const blocked = await result(cli.run(["estimate", "create", repo, "--scope=lib", "--deep-estimate", "--json"]));

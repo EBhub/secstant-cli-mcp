@@ -808,7 +808,8 @@ const scanCommands: CommandSpec<ServiceContext>[] = [
         );
       }
       const useRememberedTarget = input.positionals[0] === undefined;
-      const guidance = fromFile ?? (useRememberedTarget && remembered ? rememberedGuidance(client.baseUrl, remembered) : undefined);
+      // A given file always wins, even a blank one: it means no guidance, not the estimate's.
+      const guidance = input.has("guidance-file") ? fromFile : useRememberedTarget && remembered ? rememberedGuidance(client.baseUrl, remembered) : undefined;
       if (remembered?.accountId && expectedAccountId !== undefined && remembered.accountId !== expectedAccountId) {
         throw new ToolError("account_mismatch", "The specified account differs from the account that created this estimate.");
       }
