@@ -577,7 +577,7 @@ describe("commands and tools", () => {
 });
 
 // The real CLI as a process: the exit code, the printed commands and an interrupted answer.
-test.skipIf(process.platform === "win32")("the CLI exits 4 on a held scan, its printed command answers it, and Ctrl-C during the answer says it may have been sent", async () => {
+test("the CLI exits 4 on a held scan, its printed command answers it, and Ctrl-C during the answer says it may have been sent", async () => {
   const home = mkdtempSync(join(tmpdir(), "secstant-requote-cli-"));
   const answers: string[] = [];
   const answering = Promise.withResolvers<void>();

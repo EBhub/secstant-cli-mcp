@@ -446,15 +446,13 @@ function outage(context: ServiceContext, kind: "estimate" | "scan", id: string) 
 
 function commandArgument(value: string): string {
   if (/^[a-z0-9_./:=-]+$/i.test(value)) return value;
-  const quote = process.platform === "win32" ? "''" : "'\\''";
-  return `'${value.replaceAll("'", quote)}'`;
+  return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
 async function withInterruptHint<T>(context: ServiceContext, message: string, command: string, run: () => Promise<T>): Promise<T> {
   function interrupted(): never {
     context.status.clear();
-    const shell = process.platform === "win32" ? " in PowerShell" : "";
-    writeSync(2, `${message} Continue${shell} with:\n${command}\n`);
+    writeSync(2, `${message} Continue with:\n${command}\n`);
     process.exit(130);
   }
   process.once("SIGINT", interrupted);
@@ -1203,16 +1201,14 @@ export const uninstallCommands: CommandSpec<ServiceContext>[] = [
             ...(hadDirectory ? [`Removed ${directory}`] : []),
             executable.path === null
               ? "No installed executable to remove (running from source)."
-              : executable.removed === true
+              : executable.removed
                 ? `Removed ${executable.path}`
-                : executable.removed === "scheduled"
-                  ? `Removed ${executable.path} from its install location. Windows will try to remove the old copy for up to five minutes.`
-                  : `Could not remove ${executable.path}${executable.error ? ` (${executable.error})` : ""}. Delete it yourself.`,
+                : `Could not remove ${executable.path}${executable.error ? ` (${executable.error})` : ""}. Delete it yourself.`,
             "",
             "Other MCP clients and the Claude Desktop extension were not changed.",
           ].join("\n"),
       );
-      return executable.path !== null && executable.removed === false ? 1 : 0;
+      return executable.path !== null && !executable.removed ? 1 : 0;
     },
   },
 ];

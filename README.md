@@ -21,21 +21,49 @@ This repository holds the command-line client and the MCP server. Sign in with y
 
 ## Install
 
-macOS and Linux:
+For macOS and Linux. There is no Windows build.
+
+Download the installer and read it:
 
 ```sh
-curl -fsSL https://github.com/sigp/secstant-cli-mcp/releases/latest/download/install.sh | sh
+curl -fsSLO https://github.com/sigp/secstant-cli-mcp/releases/latest/download/install.sh
+less install.sh
 ```
 
-Windows, in PowerShell:
+Optional: verify that this repository's release workflow built it. This needs a recent [GitHub CLI](https://cli.github.com) with the `attestation` command:
 
-```powershell
-irm https://github.com/sigp/secstant-cli-mcp/releases/latest/download/install.ps1 | iex
+```sh
+gh attestation verify install.sh --repo sigp/secstant-cli-mcp --signer-workflow sigp/secstant-cli-mcp/.github/workflows/release.yml
 ```
+
+Then run it:
+
+```sh
+sh install.sh
+```
+
+The installer downloads the archive for your system, checks it against the release's `SHA256SUMS` and installs `secstant` in `~/.local/bin`.
+
+### Without the installer
+
+Download the archive for your system: `linux-x64`, `linux-arm64`, `darwin-arm64` (Apple silicon) or `darwin-x64` (Intel Mac). For example:
+
+```sh
+curl -fsSLO https://github.com/sigp/secstant-cli-mcp/releases/latest/download/secstant-linux-x64.tar.gz
+```
+
+Verify it with the `gh attestation verify` command above, with the archive's name in place of `install.sh`. Then unpack it into a directory on your `PATH`:
+
+```sh
+mkdir -p ~/.local/bin
+tar -xzf secstant-linux-x64.tar.gz -C ~/.local/bin secstant
+```
+
+The macOS builds are not signed with an Apple Developer ID or notarized. macOS may block a copy that was downloaded in a browser.
+
+### Update and remove
 
 Update with `secstant update`. Remove with `secstant uninstall`.
-
-Optional: verify a downloaded file with `gh attestation verify <file> --repo sigp/secstant-cli-mcp`.
 
 ## Quick start
 
