@@ -54,6 +54,15 @@ secstant scan show <scan-id> --wait
 secstant scan findings <scan-id>
 ```
 
+A scan whose expected cost exceeds its estimate is paused until you answer the revised estimate. `scan show` prints both prices, and `--wait` ends there with exit code 4:
+
+```sh
+secstant scan accept <scan-id>
+secstant scan decline <scan-id>
+```
+
+Accepting resumes the scan and charges it up to the revised estimate. Declining stops it without a charge.
+
 A private repository needs a GitHub token in `SECSTANT_GITHUB_TOKEN`. `secstant --help` lists every command, and `secstant <command> --help` lists its options.
 
 Sign-in is the only authentication. For CI and automation, use the Secstant API.
@@ -78,7 +87,7 @@ Review the cost, then confirm:
 Start the scan.
 ```
 
-The scan is charged to the account. When it ends:
+The scan is charged to the account. If its expected cost exceeds the estimate, the agent shows the revised estimate and asks whether to accept or decline it. When the scan ends:
 
 ```text
 Show the most severe findings of that scan.
