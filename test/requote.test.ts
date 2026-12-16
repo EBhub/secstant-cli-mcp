@@ -7,19 +7,21 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import { CommandInput } from "../src/kernel/framework";
+import { ToolError } from "../src/kernel/errors";
 import { HttpTransport, SecstantApiError } from "../src/kernel/http";
 import { ServiceClient, type AccountResponse, type Requote } from "../src/service/api";
 import { customerGroup } from "../src/service/commands";
 import { ServiceContext } from "../src/service/context";
 import { scanHeld, sendRequoteAnswer, waitForScan } from "../src/service/jobs";
-import { registerServiceTools, ServiceSession } from "../src/service/mcp";
-import { acceptResult, presentRequote, scanListView, scanView } from "../src/service/requote";
+import { registerServiceTools, SERVICE_MCP_INSTRUCTIONS, ServiceSession } from "../src/service/mcp";
+import { acceptRefusal, acceptResult, presentRequote, scanListView, scanView } from "../src/service/requote";
 import { fixtureCli } from "./fixtures/cli";
 
 const SERVICE = "https://fixture.invalid";
 const SCAN_ID = "scan_cccccccc-1111-2222-3333-444444444444";
 const HOUR = 60 * 60_000;
-const NOW = Date.parse("2026-12-15T12:00:00Z");
+// The commands read the real clock, so a fixed date would age past the hold guard.
+const NOW = Date.now();
 const RECENT = new Date(NOW - HOUR).toISOString();
 
 type Company = AccountResponse["company"];
@@ -73,6 +75,28 @@ describe("presenting a revised estimate", () => {
     const old = requote({ requested_at: new Date(NOW - 23 * HOUR).toISOString() });
     expect(presentRequote(old, company({ availableCredits: 4 }), NOW)).toMatchObject({ credits_needed: 5, credits_short: true });
     expect(presentRequote(old, company({ availableCredits: 5 }), NOW)).toMatchObject({ credits_needed: 5, credits_short: false });
+  });
+
+  test("the hold is as old as the scan's submission, not as its requote", () => {
+    const at = (hours: number) => new Date(NOW - hours * HOUR).toISOString();
+    const short = company({ availableCredits: 3 });
+    // Submitted 24.5 hours ago, and 3 hours on the way to the cost check.
+    const raw = requote({ requested_at: at(21.5) });
+    expect(presentRequote(raw, short, NOW)).toMatchObject({ credits_needed: 3, credits_short: false });
+    expect(presentRequote(raw, short, NOW, at(24.5))).toMatchObject({ credits_needed: 5, credits_short: true });
+    expect(presentRequote(raw, short, NOW, at(22))).toMatchObject({ credits_needed: 3, credits_short: false });
+    for (const unknown of [null, "not a date"]) expect(presentRequote(raw, short, NOW, unknown)).toMatchObject({ credits_needed: 5, credits_short: true, hold_may_have_lapsed: null });
+  });
+
+  test("a refusal for credits says what is known of the hold", () => {
+    const at = (hours: number) => new Date(NOW - hours * HOUR).toISOString();
+    const refusal = (free: number, submitted: string | null) => acceptRefusal(presentRequote(requote(), company({ availableCredits: free }), NOW, submitted));
+    expect(refusal(2, at(2))).toBe("Accepting needs 3 credits available and the account has 2. Add credits, then accept.");
+    expect(refusal(3, at(24.5))).toBe("The scan's credit hold may have lapsed, so accepting may need up to 5 credits available and the account has 3. Add credits, then accept.");
+    expect(refusal(3, null)).toBe("The age of the scan's credit hold could not be read, so accepting may need up to 5 credits available and the account has 3. Try again, or add credits.");
+    // Trying again cannot help when even the difference is not covered.
+    expect(refusal(2, null)).toEndWith("the account has 2. Add credits, then accept.");
+    expect(refusal(3, at(2))).toBeNull();
   });
 
   test("an accept that reserves nothing more is never blocked by the balance", () => {
@@ -383,12 +407,107 @@ describe("commands and tools", () => {
 
   test("scan accept sends nothing when the credits do not cover it, and exits 4", async () => {
     service.account = json({ company: company({ availableCredits: 2 }) });
+    service.list = json({ scans: [{ ...heldScan(), created_date: RECENT }], limit: 100, offset: 0 });
     service.scan = [held()];
     const result = await run("scan accept", [SCAN_ID]);
     expect(result.code).toBe(4);
     expect(result.output).toMatchObject({ answer: "not_sent", requote: { credits_needed: 3, credits_available: 2, credits_short: true } });
     expect(result.output?.reason).toContain("Add credits");
     expect(posts(service.requests)).toEqual([]);
+  });
+
+  test("an accept counts the hold's age from the submission, and looks it up only when that decides", async () => {
+    const ago = (hours: number) => new Date(Date.now() - hours * HOUR).toISOString();
+    const listed = (created_date: string, id = SCAN_ID) => json({ scans: [{ ...heldScan(), id, created_date }], limit: 100, offset: 0 });
+    const lookups = () => service.requests.filter((request) => request.startsWith("GET /scans?"));
+    const paused = held({ requested_at: ago(21.5) });
+    const accept = { scan_id: SCAN_ID, answer: "accept", revised_amount: 5 };
+
+    service.account = json({ company: company({ availableCredits: 3 }) });
+    for (const list of [listed(ago(24.5)), listed(ago(22), "scan_other"), json({ error: { code: "forbidden", message: "no" } }, 403)]) {
+      service.requests.length = 0;
+      service.list = list;
+      service.scan = [paused];
+      expect(await run("scan accept", [SCAN_ID])).toMatchObject({ code: 4, output: { answer: "not_sent", requote: { credits_needed: 5, credits_available: 3, credits_short: true } } });
+      expect((await call("scan_requote", accept)).body).toMatchObject({ answer: "not_sent", requote: { credits_needed: 5 } });
+      expect((await run("scan show", [SCAN_ID])).output?.requote).toMatchObject({ credits_needed: 5, credits_short: true });
+      expect(posts(service.requests)).toEqual([]);
+    }
+    expect(lookups()[0]).toContain("status=awaiting_approval");
+
+    service.requests.length = 0;
+    service.list = listed(ago(22));
+    expect((await run("scan accept", [SCAN_ID])).output).toMatchObject({ answer: "queued" });
+    expect((await call("scan_requote", accept)).body).toMatchObject({ answer: "queued" });
+    expect(posts(service.requests)).toHaveLength(2);
+
+    // Credits that do not cover the difference either: the whole shortfall is stated at once.
+    service.list = listed(ago(24.5));
+    service.account = json({ company: company({ availableCredits: 2 }) });
+    const short = await run("scan accept", [SCAN_ID]);
+    expect(short).toMatchObject({ code: 4, output: { answer: "not_sent", requote: { credits_needed: 5, credits_available: 2 } } });
+
+    // Credits that cover the whole amount and USD accounts need no lookup.
+    service.list = listed(ago(24.5));
+    service.requests.length = 0;
+    for (const billed of [company({ availableCredits: 5 }), company(null)]) {
+      service.account = json({ company: billed });
+      await run("scan accept", [SCAN_ID]);
+    }
+    expect(lookups()).toEqual([]);
+    expect(posts(service.requests)).toHaveLength(2);
+  });
+
+  test("a lookup that fails asks to try again, and an account problem is reported as one", async () => {
+    service.account = json({ company: company({ availableCredits: 3 }) });
+    service.scan = [held({ requested_at: new Date().toISOString() })];
+    service.list = json({ error: { code: "unavailable", message: "no" } }, 403);
+    const refused = await run("scan accept", [SCAN_ID]);
+    expect(refused).toMatchObject({ code: 4, output: { answer: "not_sent" } });
+    expect(refused.output?.reason).toContain("Try again, or add credits.");
+
+    const listScans = spyOn(ServiceClient.prototype, "listScans").mockRejectedValue(new ToolError("account_mismatch", "The signed-in account changed during this job."));
+    try {
+      expect((await run("scan accept", [SCAN_ID])).error).toMatchObject({ code: "account_mismatch" });
+    } finally {
+      listScans.mockRestore();
+    }
+    expect(posts(service.requests)).toEqual([]);
+  });
+
+  test("a wait that ends during the lookup keeps the prices and who may answer", async () => {
+    service.account = json({ company: company({ availableCredits: 3 }, null, ["scan.read"]) });
+    service.scan = [held({ requested_at: new Date().toISOString() })];
+    service.list = (init) => new Promise((_, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal!.reason)));
+    const result = await call("wait", { wait_id: "scan:" + SCAN_ID, timeout_seconds: 1 });
+    expect(result.body).toMatchObject({ status: "awaiting_approval", requote: { unit: "credits", original: 2, revised: 5, can_answer: false } });
+    expect(result.body.next).toContain("A member with permission to start scans can answer this estimate.");
+  });
+
+  test("scan show does not say that an accept reserves nothing more", async () => {
+    service.scan = [held({ original_usd: 45 })];
+    const shown = (await text("scan show", [SCAN_ID])).text;
+    expect(shown).toContain("original estimate  5 credits");
+    expect(shown).not.toContain("reserves no more");
+  });
+
+  test("the MCP instructions cover a user who may not answer", () => {
+    expect(SERVICE_MCP_INSTRUCTIONS).toContain("When `requote.can_answer` is false");
+  });
+
+  test("a member who cannot start scans is not asked for a decision", async () => {
+    service.account = json({ company: company({}, null, ["scan.read"]) });
+    service.scan = [held()];
+    const sentence = "A member with permission to start scans can answer this estimate.";
+    for (const result of [await call("scan_get", { scan_id: SCAN_ID }), await call("wait", { wait_id: "scan:" + SCAN_ID, timeout_seconds: 5 })]) {
+      expect(result.body).toMatchObject({ status: "awaiting_approval", requote: { can_answer: false, original: 2, revised: 5 } });
+      expect(result.body.next).toContain(sentence);
+      expect(result.body.next).not.toContain("secstant_scan_requote");
+      expect(result.body.next).not.toContain("Let the user decide");
+    }
+    const shown = (await text("scan show", [SCAN_ID])).text;
+    expect(shown).toContain(sentence);
+    expect(shown).not.toContain("scan accept");
   });
 
   test("scan accept sends nothing at the scan cost limit", async () => {

@@ -89,7 +89,7 @@ import {
   removeFromClaudeCode,
 } from "./mcp-install";
 import { configDir, storedServices } from "./credentials";
-import { ACCEPT_DELAY, acceptRefusal, acceptResult, amountText, heldRequote, presentRequote, requoteOutcomeText, scanListView, scanView, type RequoteView } from "./requote";
+import { ACCEPT_DELAY, CANNOT_ANSWER, acceptRefusal, acceptResult, amountText, heldRequote, presentHeld, presentRequote, requoteOutcomeText, scanListView, scanView, type RequoteView } from "./requote";
 import { requireMinimumVersion, update } from "./update";
 
 type CheckStatus = "ok" | "warn" | "fail";
@@ -662,8 +662,7 @@ function heldLines(scan: Scan, view: RequoteView, baseUrl: string): string[] {
   if (view.notice) lines.push(view.notice);
   const refusal = acceptRefusal(view);
   if (refusal) lines.push(refusal);
-  else if (view.unit === "credits" && view.credits_needed === 0) lines.push("Accepting reserves no more credits than the scan already holds.");
-  if (view.can_answer === false) return [...lines, "A member with permission to start scans can answer this estimate."];
+  if (view.can_answer === false) return [...lines, CANNOT_ANSWER];
   if (!refusal) lines.push(`Accept and resume at the revised price:  ${jobReadCommand(baseUrl, "scan accept", scan.id)}`);
   lines.push(`Decline and stop the scan without a charge:  ${jobReadCommand(baseUrl, "scan decline", scan.id)}`);
   return lines;
@@ -787,7 +786,7 @@ function answerCommand(answer: RequoteAnswer): CommandSpec<ServiceContext> {
           [...lines, "", scanText(current, [], service.baseUrl, view)].join("\n"),
         );
       if (bound) {
-        const presented = presentRequote(scan.requote ?? {}, bound.account.company);
+        const presented = await presentHeld(service, scan, bound.account.company);
         const refusal = acceptRefusal(presented);
         if (refusal) {
           report("not_sent", scan, presented, ["No answer was sent: the revised estimate cannot be accepted now."], refusal);

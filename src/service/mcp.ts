@@ -36,7 +36,7 @@ import {
   type JobInput,
   type ResolvedJob,
 } from "./jobs";
-import { ACCEPT_DELAY, acceptRefusal, heldRequote, presentRequote, requoteSummary, sameAmount, type RequoteView } from "./requote";
+import { ACCEPT_DELAY, CANNOT_ANSWER, acceptRefusal, heldRequote, presentHeld, presentRequote, requoteSummary, sameAmount, type RequoteView } from "./requote";
 import { requireMinimumVersion } from "./update";
 
 type JobHandle = { kind: "scan" | "estimate"; id: string };
@@ -62,7 +62,7 @@ const REQUOTE_DECISION =
 export const SERVICE_MCP_INSTRUCTIONS = [
   "Secstant scans GitHub repositories for security vulnerabilities through the Secstant service, under the user's Sigma Prime account. A scan is charged to the account.",
   "Flow: secstant_account (credits, cost limit, teams) -> secstant_scan_start -> secstant_wait -> secstant_scan_get.",
-  "A scan whose expected cost exceeds its estimate is paused by the service with status awaiting_approval and a `requote` holding the original and the revised estimate. secstant_wait and secstant_scan_get return it. " + REQUOTE_DECISION + " After an answer, secstant_wait reports what became of it: the scan runs on, has failed with estimate_not_accepted, or is awaiting_approval again because the answer was not applied.",
+  "A scan whose expected cost exceeds its estimate is paused by the service with status awaiting_approval and a `requote` holding the original and the revised estimate. secstant_wait and secstant_scan_get return it. " + REQUOTE_DECISION + " When `requote.can_answer` is false, the user may not answer it: follow `next` instead. After an answer, secstant_wait reports what became of it: the scan runs on, has failed with estimate_not_accepted, or is awaiting_approval again because the answer was not applied.",
   "When the service requires an estimate and secstant_scan_start has no estimate_id, it creates the estimate and returns status estimate_pending with wait_id estimate:<id> and scan_arguments. Pass that wait_id to secstant_wait until the estimate is completed. Then " + COST_DECISION + " Call secstant_scan_start again with scan_arguments, which carry the estimate_id and the exact commit, base, scope and team of the estimate, only after the user decided to start.",
   "secstant_estimate_create prices a scan without starting it. Use it only when the user wants the cost first.",
   "The tools do not ask the user anything. The service refuses a scan that the account's credits, spend limits or cost limit do not allow. The one check the tools make themselves: secstant_scan_requote does not send an accept that the account's credits or cost limit cannot cover, because the service would end the scan.",
@@ -162,6 +162,9 @@ interface FindingsPage {
 function heldNext(scan: Scan, view: RequoteView): string {
   if (view.answer_pending) {
     return `An answer to the revised estimate is queued and the service has not applied it yet. ${ACCEPT_DELAY} Call secstant_wait with wait_id scan:${scan.id}, and again while it returns running.`;
+  }
+  if (view.can_answer === false) {
+    return `The scan is paused because its expected cost exceeds the original estimate. The user's role does not allow them to accept or decline it, so do not ask them to decide. Tell them both prices from \`requote\` and that: ${CANNOT_ANSWER} Do not call secstant_wait for this scan before someone has answered: nothing changes until then.`;
   }
   const refusal = acceptRefusal(view);
   const blocked = refusal ? ` It cannot be accepted now: ${refusal} The user can decline, or accept once that is resolved.` : "";
@@ -631,7 +634,7 @@ export function registerServiceTools(server: McpServer, session: ServiceSession)
           return { answer: "not_sent", wait_id: waitId, ...scanResult(scan), next: `An answer is already queued. It may not be this one. ${queuedNext}` };
         }
         if (bound) {
-          const presented = presentRequote(scan.requote ?? {}, bound.account.company);
+          const presented = await presentHeld(service, scan, bound.account.company, extra.signal);
           const refusal = acceptRefusal(presented);
           if (refusal) return { answer: "not_sent", reason: refusal, wait_id: waitId, ...scanResult(scan, {}, presented) };
           if (args.revised_amount === undefined) {

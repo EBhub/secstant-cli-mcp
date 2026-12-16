@@ -1,5 +1,8 @@
+import { ToolError } from "../kernel/errors";
+import { SecstantApiError } from "../kernel/http";
 import { formatUsd } from "../kernel/output";
 import type { AccountResponse, Requote, Scan, ScanList, ScanListEntry, ServiceClient } from "./api";
+import { SignInError } from "./credentials";
 
 // A scan whose first estimate does not cover its expected cost is held by the service
 // (status awaiting_approval) until someone accepts or declines the revised estimate.
@@ -33,12 +36,19 @@ export interface RequoteView extends RequoteSummary {
   credits_needed: number | null;
   credits_available: number | null;
   credits_short: boolean;
+  // Whether the scan's credit hold may have lapsed, so that accepting may need the whole
+  // revised amount. Null when that was not checked, or could not be.
+  hold_may_have_lapsed: boolean | null;
 }
 
 // The service's hold for a scan lapses after a day by default. Accepting then needs the
 // whole revised amount free and not only the difference to the original estimate, and an
-// accept the account cannot cover ends the scan. The hold is at least as old as the requote.
+// accept the account cannot cover ends the scan. The hold is made when the scan is
+// submitted, which can be hours before the requote.
 const HOLD_EXPIRY_GUARD_MS = 23 * 60 * 60_000;
+const SUBMISSION_LOOKUP_LIMIT = 100;
+
+export const CANNOT_ANSWER = "A member with permission to start scans can answer this estimate.";
 
 export function usdToCredits(usd: number, unitCents: number): number {
   if (!Number.isFinite(usd) || usd <= 0) return 0;
@@ -56,7 +66,9 @@ export function requoteSummary(raw: Requote): RequoteSummary {
   };
 }
 
-export function presentRequote(raw: Requote, company: Company | null, now: number = Date.now()): RequoteView {
+// submitted is when the scan was submitted: undefined when it was not looked up, null when
+// the lookup did not find it. The hold may then have lapsed.
+export function presentRequote(raw: Requote, company: Company | null, now: number = Date.now(), submitted?: string | null): RequoteView {
   const summary = requoteSummary(raw);
   const unknown: RequoteView = {
     ...summary,
@@ -69,6 +81,7 @@ export function presentRequote(raw: Requote, company: Company | null, now: numbe
     credits_needed: null,
     credits_available: null,
     credits_short: false,
+    hold_may_have_lapsed: null,
   };
   if (!company) return unknown;
   const canAnswer = Array.isArray(company.permissions) ? company.permissions.includes("scan.create") : null;
@@ -97,27 +110,58 @@ export function presentRequote(raw: Requote, company: Company | null, now: numbe
     can_answer: canAnswer,
   };
   if (!credits || !usable || revised === null || typeof credits.availableCredits !== "number") return view;
-  const requested = raw.requested_at ? Date.parse(raw.requested_at) : NaN;
-  const holdMayHaveLapsed = Number.isFinite(requested) && now - requested >= HOLD_EXPIRY_GUARD_MS;
-  if (original === null && !holdMayHaveLapsed) return view;
-  const needed = holdMayHaveLapsed ? revised : Math.max(0, revised - (original ?? 0));
+  const older = (date: string | null | undefined) => now - Date.parse(date ?? "") >= HOLD_EXPIRY_GUARD_MS;
+  const submissionUnknown = submitted !== undefined && !Number.isFinite(Date.parse(submitted ?? ""));
+  const lapsed = older(raw.requested_at) || older(submitted);
+  const needsAll = lapsed || submissionUnknown;
+  const hold = { hold_may_have_lapsed: lapsed ? true : submitted === undefined || submissionUnknown ? null : false };
+  if (original === null && !needsAll) return { ...view, ...hold };
+  const needed = needsAll ? revised : Math.max(0, revised - (original ?? 0));
   return {
     ...view,
+    ...hold,
     credits_needed: needed,
     credits_available: credits.availableCredits,
     credits_short: needed > 0 && credits.availableCredits < needed,
   };
 }
 
+// When the scan was submitted. Only the scan list says so.
+async function submittedAt(service: ServiceClient, id: string, signal?: AbortSignal): Promise<string | null> {
+  try {
+    const list = await service.listScans({ status: "awaiting_approval", limit: SUBMISSION_LOOKUP_LIMIT }, signal);
+    return list.scans.find((scan) => scan.id === id)?.created_date ?? null;
+  } catch (error) {
+    // A sign-in or account problem is not an unknown date: it is reported as what it is.
+    const account = error instanceof SignInError || error instanceof ToolError || (error instanceof SecstantApiError && error.status === 401);
+    if (signal?.aborted || account) throw error;
+    return null;
+  }
+}
+
+// A held scan's requote for an account that was read. The submission date costs a request,
+// so it is looked up only when the credits do not cover the whole revised amount: it then
+// decides whether they cover an accept, or how many are missing.
+export async function presentHeld(service: ServiceClient, scan: Scan, company: Company | null, signal?: AbortSignal): Promise<RequoteView> {
+  const raw = scan.requote ?? {};
+  const view = presentRequote(raw, company);
+  const available = company?.credits?.availableCredits;
+  const decides = view.can_accept && !view.hold_may_have_lapsed && view.revised !== null && typeof available === "number" && available < view.revised;
+  return decides ? presentRequote(raw, company, Date.now(), await submittedAt(service, scan.id, signal)) : view;
+}
+
 // Reads the account for a held scan's prices. A scan that is not held costs no request.
 // The scan stays readable when the account is not: the prices are then left unknown.
 export async function heldRequote(service: ServiceClient, scan: Scan, signal?: AbortSignal, caller: AbortSignal | undefined = signal): Promise<RequoteView | null> {
   if (scan.status !== "awaiting_approval" || !scan.requote) return null;
+  let company: Company | null = null;
   try {
-    return presentRequote(scan.requote, (await service.account({ signal })).company ?? null);
+    company = (await service.account({ signal })).company ?? null;
+    return await presentHeld(service, scan, company, signal);
   } catch (error) {
     if (caller?.aborted) throw error;
-    return presentRequote(scan.requote, null);
+    // With the account read, only the submission date is missing.
+    return presentRequote(scan.requote, company, Date.now(), null);
   }
 }
 
@@ -178,7 +222,13 @@ export function acceptRefusal(view: RequoteView): string | null {
   if (view.limit !== null) return `The revised estimate must be below the account's scan cost limit of ${amountText(view.limit, view.unit)}, so it cannot be accepted.`;
   if (!view.can_accept) return "The revised price is not available, so the estimate cannot be accepted yet.";
   if (view.credits_short) {
-    return `Accepting needs ${amountText(view.credits_needed, "credits")} available and the account has ${view.credits_available}. Add credits, then accept.`;
+    const has = `available and the account has ${view.credits_available}.`;
+    if (view.hold_may_have_lapsed === false) return `Accepting needs ${amountText(view.credits_needed, "credits")} ${has} Add credits, then accept.`;
+    const upTo = `so accepting may need up to ${amountText(view.credits_needed, "credits")} ${has}`;
+    if (view.hold_may_have_lapsed) return `The scan's credit hold may have lapsed, ${upTo} Add credits, then accept.`;
+    // Trying again helps only when the credits cover an accept under a hold that still stands.
+    const mayCover = view.original === null || view.revised === null || (view.credits_available ?? 0) >= view.revised - view.original;
+    return `The age of the scan's credit hold could not be read, ${upTo} ${mayCover ? "Try again, or add credits." : "Add credits, then accept."}`;
   }
   return null;
 }
