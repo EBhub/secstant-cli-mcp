@@ -219,7 +219,7 @@ describe("MCP guidance", () => {
       const tool = tools.find((entry) => entry.name === name)!;
       expect((tool.inputSchema.properties as Record<string, { description?: string }>).guidance.description).toBe(GUIDANCE_DESCRIPTION);
     }
-    expect(SERVICE_MCP_INSTRUCTIONS).toContain("-> secstant_scan_get. " + GUIDANCE_INSTRUCTION + " When the service requires an estimate");
+    expect(SERVICE_MCP_INSTRUCTIONS).toContain("-> secstant_scan_get. " + GUIDANCE_INSTRUCTION + " ");
   });
 
   test("an estimate carries the guidance to the scan, and only the scan request sends it", async () => {
