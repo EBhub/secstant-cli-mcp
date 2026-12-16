@@ -25,7 +25,9 @@ import {
   prepareJob,
   resolveScanId,
   retryableWaitError,
+  scanHeld,
   scanSeconds,
+  sendRequoteAnswer,
   storedGuidance,
   submitEstimate,
   submitScan,
@@ -36,6 +38,7 @@ import {
   type JobInput,
   type ResolvedJob,
 } from "./jobs";
+import { ACCEPT_DELAY, CANNOT_ANSWER, acceptRefusal, heldRequote, presentHeld, presentRequote, requoteSummary, sameAmount, type RequoteView } from "./requote";
 import { requireMinimumVersion } from "./update";
 
 type JobHandle = { kind: "scan" | "estimate"; id: string };
@@ -56,16 +59,20 @@ const MAX_FINDINGS_PAGE = 100;
 const COST_DECISION =
   "tell the user that starting the scan is charged to their account and how much the estimate says it costs, and let the user decide whether to start or cancel.";
 
+const REQUOTE_DECISION =
+  "Tell the user the original and the revised estimate from `requote` (in its `unit`), that accepting resumes the scan and charges it up to the revised estimate, and that declining stops it without a charge. Let the user decide. Then call secstant_scan_requote with their answer. Do not call secstant_wait for this scan before an answer was sent: nothing changes until then.";
+
 export const SERVICE_MCP_INSTRUCTIONS = [
   "Secstant scans GitHub repositories for security vulnerabilities through the Secstant service, under the user's Sigma Prime account. A scan is charged to the account.",
   "Flow: secstant_account (credits, cost limit, teams) -> secstant_scan_start -> secstant_wait -> secstant_scan_get.",
   "If the user has documentation, invariants or a threat model for the repository, pass it as guidance.",
+  "A scan whose expected cost exceeds its estimate is paused by the service with status awaiting_approval and a `requote` holding the original and the revised estimate. secstant_wait and secstant_scan_get return it. " + REQUOTE_DECISION + " When `requote.can_answer` is false, the user may not answer it: follow `next` instead. After an answer, secstant_wait reports what became of it: the scan runs on, has failed with estimate_not_accepted, or is awaiting_approval again because the answer was not applied.",
   "When the service requires an estimate and secstant_scan_start has no estimate_id, it creates the estimate and returns status estimate_pending with wait_id estimate:<id> and scan_arguments. Pass that wait_id to secstant_wait until the estimate is completed. Then " + COST_DECISION + " Call secstant_scan_start again with scan_arguments, which carry the estimate_id and the exact commit, base, scope and team of the estimate, only after the user decided to start.",
   "secstant_estimate_create prices a scan without starting it. Use it only when the user wants the cost first.",
-  "The tools do not ask the user anything and apply no limit of their own: the service refuses a scan that the account's credits, spend limits or cost limit do not allow.",
+  "The tools do not ask the user anything. The service refuses a scan that the account's credits, spend limits or cost limit do not allow. The one check the tools make themselves: secstant_scan_requote does not send an accept that the account's credits or cost limit cannot cover, because the service would end the scan.",
   "A paid submission requires an idempotency_key. If secstant_scan_start returns ready_to_start, use its scan_arguments for the authorized scan. After submission_unknown, retry with the returned scan_arguments. After cancellation or a lost response, add recover: true to the original pinned scan_arguments before resubmitting. If the arguments were lost, check scan history before starting again. Use a fresh key for a new scan.",
   "An estimate created on this computer is pending until a scan uses it or secstant_estimate_cancel clears it. While one is pending, secstant_estimate_create and secstant_scan_start for another scan return code pending_estimate. Ask the user whether to start its scan or cancel it.",
-  "Long operations return a wait_id (scan:<id> or estimate:<id>). Pass it to secstant_wait until status is no longer running, waiting at least retry_after_seconds between calls when returned. An estimate typically takes 60 seconds, or 1200 with deep_estimate or a base, and a scan at least 1800.",
+  "Long operations return a wait_id (scan:<id> or estimate:<id>). Pass it to secstant_wait until status is no longer running, waiting at least retry_after_seconds between calls when returned. A scan can also end the wait with status awaiting_approval. An estimate typically takes 60 seconds, or 1200 with deep_estimate or a base, and a scan at least 1800.",
   "A private repository needs a GitHub token with read access to its contents in SECSTANT_GITHUB_TOKEN of this server's environment. The tools take no token. When it is missing, ask the user to set it in the MCP server's configuration. Never ask the user to paste a token into the conversation.",
   "Findings have no ids: they are numbered by severity within one scan, and secstant_scan_get takes that number.",
   `A completed scan returns the counts by severity and its ${FINDINGS_PAGE} most severe findings. secstant_scan_get pages through the rest and opens one finding. Give the user the counts and the findings returned, then ask which finding or severity to open. Do not list every finding. \`secstant scan findings <scan-id> --out <file>\` in a terminal writes all findings to a file.`,
@@ -160,9 +167,24 @@ interface FindingsPage {
   offset?: number;
 }
 
-function scanResult(scan: Scan, page: FindingsPage = {}): Record<string, unknown> {
+function heldNext(scan: Scan, view: RequoteView): string {
+  if (view.answer_pending) {
+    return `An answer to the revised estimate is queued and the service has not applied it yet. ${ACCEPT_DELAY} Call secstant_wait with wait_id scan:${scan.id}, and again while it returns running.`;
+  }
+  if (view.can_answer === false) {
+    return `The scan is paused because its expected cost exceeds the original estimate. The user's role does not allow them to accept or decline it, so do not ask them to decide. Tell them both prices from \`requote\` and that: ${CANNOT_ANSWER} Do not call secstant_wait for this scan before someone has answered: nothing changes until then.`;
+  }
+  const refusal = acceptRefusal(view);
+  const blocked = refusal ? ` It cannot be accepted now: ${refusal} The user can decline, or accept once that is resolved.` : "";
+  const amount = refusal ? "" : " For accept, pass requote.revised as revised_amount.";
+  return `The scan is paused because its expected cost exceeds the original estimate. ${REQUOTE_DECISION}${amount}${blocked}`;
+}
+
+// presented carries the prices of a held scan. Without it, a held scan reports them as unknown.
+function scanResult(scan: Scan, page: FindingsPage = {}, presented: RequoteView | null = null): Record<string, unknown> {
   const done = scan.status === "completed" && Array.isArray(scan.findings);
-  const running = !done && scan.status !== "failed";
+  const held = scan.status === "awaiting_approval" ? (presented ?? presentRequote(scan.requote ?? {}, null)) : null;
+  const running = !done && scan.status !== "failed" && !held;
   const all = done ? numberedFindings(scan) : [];
   const selected = done ? selectFindings(scan, page.severities ?? []) : [];
   const offset = page.offset ?? 0;
@@ -174,6 +196,11 @@ function scanResult(scan: Scan, page: FindingsPage = {}): Record<string, unknown
     repositories: scan.repositories ?? [],
     estimated_completion_seconds: running ? (scan.estimated_completion_seconds ?? SCAN_MINIMUM_SECONDS) : null,
     error: withFailureAction(scan).error ?? null,
+    ...(held
+      ? { requote: held.answer_pending && !presented ? requoteSummary(scan.requote ?? {}) : held, next: heldNext(scan, held) }
+      : scan.requote
+        ? { requote: requoteSummary(scan.requote) }
+        : {}),
     ...(done
       ? {
           cost_usd: scan.cost_usd ?? null,
@@ -198,7 +225,10 @@ function scanResult(scan: Scan, page: FindingsPage = {}): Record<string, unknown
 }
 
 function findingResult(scan: Scan, number: number, full: boolean): Record<string, unknown> {
-  const { finding } = findingByNumber(completedScan(scan, `secstant_wait with wait_id scan:${scan.id}`), number);
+  const { finding } = findingByNumber(
+    completedScan(scan, `secstant_wait with wait_id scan:${scan.id}`, "call secstant_scan_get without `finding` to see the revised estimate"),
+    number,
+  );
   const identity = { scan_id: scan.id, number };
   if (full) return { ...identity, ...finding };
   return {
@@ -223,22 +253,29 @@ async function waitForJob(
   const timeout = AbortSignal.timeout(Math.min(timeoutSeconds ?? DEFAULT_WAIT_SECONDS, MAX_WAIT_SECONDS) * 1000);
   const combined = AbortSignal.any([signal, timeout]);
   let remaining: number | null = null;
+  let answerQueued = false;
   let retryAt = 0;
   const onRateLimit = (until: number) => { retryAt = until; };
   try {
     const resolve = handle.kind === "scan" ? resolveScanId : resolveEstimateId;
     const id = await resolve(service, handle.id, combined);
     waitId = jobWaitId({ kind: handle.kind, id });
+    let held: Scan | null = null;
     const result =
       handle.kind === "scan"
         ? scanResult(
-            await waitForScan(service, id, {
+            (held = await waitForScan(service, id, {
               signal: combined,
               onRateLimit,
               onPoll: (scan) => {
-                remaining = scan.estimated_completion_seconds ?? SCAN_MINIMUM_SECONDS;
+                // A scan still waited on in this state has an answer queued. The hold is not part of its estimated time.
+                answerQueued = scan.status === "awaiting_approval";
+                remaining = answerQueued ? null : (scan.estimated_completion_seconds ?? SCAN_MINIMUM_SECONDS);
               },
-            }),
+            })),
+            {},
+            // An unreadable account or the wait's own deadline leaves the prices unknown. It does not turn a held scan into a running one.
+            await heldRequote(service, held, combined, signal),
           )
         : estimateResult(
             await waitForEstimate(service, id, {
@@ -273,6 +310,7 @@ async function waitForJob(
       status: "running",
       wait_id: waitId,
       estimated_completion_seconds: remaining,
+      ...(answerQueued ? { answer_queued: true, next: `An answer to the revised estimate is queued and the service has not applied it yet. ${ACCEPT_DELAY} Call secstant_wait again.` } : {}),
       ...(retryAfter > 0 ? { retry_after_seconds: retryAfter, next: `Wait at least ${retryAfter} seconds before calling secstant_wait again.` } : {}),
     };
   }
@@ -509,7 +547,7 @@ export function registerServiceTools(server: McpServer, session: ServiceSession)
           ...resolvedFields(job),
           team_id: accepted.team_id === undefined ? job.teamId : accepted.team_id,
           estimated_completion_seconds: scanSeconds(accepted, estimate),
-          next: "Call secstant_wait with wait_id until status is completed or failed, then secstant_scan_get for the findings.",
+          next: "Call secstant_wait with wait_id until status is completed or failed, then secstant_scan_get for the findings. If it returns awaiting_approval, follow the `next` of that result.",
         };
       }),
   );
@@ -517,9 +555,9 @@ export function registerServiceTools(server: McpServer, session: ServiceSession)
   server.registerTool(
     "secstant_scan_list",
     {
-      description: "List the scans of the user's account, newest first: id, status, repository, commit, cost, team and who started it. The service returns no total count.",
+      description: "List the scans of the user's account, newest first: id, status, repository, commit, cost, team and who started it. A scan with status awaiting_approval is paused for a decision on its revised estimate: secstant_scan_get shows the prices. The service returns no total count.",
       inputSchema: {
-        status: z.enum(["pending", "processing", "completed", "failed"]).optional().describe("Only scans with this status"),
+        status: z.enum(["pending", "processing", "awaiting_approval", "completed", "failed"]).optional().describe("Only scans with this status"),
         limit: z.number().int().min(1).max(100).optional().describe("Number of scans (default 20)"),
         offset: z.number().int().min(0).optional().describe("Skip this many scans"),
       },
@@ -544,6 +582,7 @@ export function registerServiceTools(server: McpServer, session: ServiceSession)
             credits: scan.credits ?? null,
             team_id: scan.team_id,
             initiated_by: scan.initiated_by ?? null,
+            ...(scan.requote ? { requote: requoteSummary(scan.requote) } : {}),
           })),
         };
       }),
@@ -553,7 +592,7 @@ export function registerServiceTools(server: McpServer, session: ServiceSession)
     "secstant_scan_get",
     {
       description:
-        `Show a scan. A completed scan returns its finding counts by severity and its findings ${FINDINGS_PAGE} at a time, most severe first (number, severity, confidence, title, files). offset and limit page through them, severity narrows them, and more_findings says how many are left. Pass \`finding\` to get one finding: description, recommendation and the explanation of each place it is in. With detail "full" it also returns the code snippets and fixes. Findings are numbered by severity, then confidence, within the scan. The service gives them no ids and no line numbers. A failed scan carries its error with the action to take.`,
+        `Show a scan. A completed scan returns its finding counts by severity and its findings ${FINDINGS_PAGE} at a time, most severe first (number, severity, confidence, title, files). offset and limit page through them, severity narrows them, and more_findings says how many are left. Pass \`finding\` to get one finding: description, recommendation and the explanation of each place it is in. With detail "full" it also returns the code snippets and fixes. Findings are numbered by severity, then confidence, within the scan. The service gives them no ids and no line numbers. A failed scan carries its error with the action to take. A scan with status awaiting_approval is paused for a decision on its revised estimate: it carries \`requote\` with the original and the revised estimate, in credits for a credit-billed account and in USD otherwise, and a \`next\` to follow.`,
       inputSchema: {
         scan_id: z.string().min(1).describe("Full scan ID or unique prefix from recent history"),
         severity: z.array(z.string()).optional().describe("Only findings of these severities"),
@@ -569,15 +608,85 @@ export function registerServiceTools(server: McpServer, session: ServiceSession)
         const service = await context.service();
         const id = await resolveScanId(service, args.scan_id, extra.signal);
         const scan = await service.getScan(id, { signal: extra.signal });
-        if (args.finding === undefined) return scanResult(scan, { severities: args.severity, limit: args.limit, offset: args.offset });
+        if (args.finding === undefined) {
+          return scanResult(scan, { severities: args.severity, limit: args.limit, offset: args.offset }, await heldRequote(service, scan, extra.signal));
+        }
         return findingResult(scan, args.finding, args.detail === "full");
+      }),
+  );
+
+  server.registerTool(
+    "secstant_scan_requote",
+    {
+      description:
+        "Answer the revised estimate of a scan that is paused with status awaiting_approval. accept resumes the scan and charges it up to the revised estimate. decline stops the scan without a charge and cannot be undone. Call it only after the user was shown both prices and decided. " +
+        "accept needs revised_amount: the `revised` number from the scan's `requote` that the user agreed to. The tool sends nothing when it differs from the current revised estimate, or when the estimate cannot be accepted because of the scan cost limit or the account's credits. " +
+        "The service applies the answer after this call returns: pass wait_id to secstant_wait to learn what became of it. If the scan returns to awaiting_approval, the answer was not applied and its `requote.notice` may say why.",
+      inputSchema: {
+        scan_id: z.string().min(1).describe("Full scan ID or unique prefix from recent history"),
+        answer: z.enum(["accept", "decline"]).describe("The user's decision"),
+        revised_amount: z.number().optional().describe("With accept: requote.revised of the scan, in the unit of requote.unit, as shown to the user"),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+    },
+    (args, extra) =>
+      session.run(async (context) => {
+        const client = await context.service();
+        const accept = args.answer === "accept";
+        // An accept is charged: the account read, the scan read and the answer go out under one account.
+        // A decline needs no account read, which fails when the billing service is down.
+        const bound = accept ? await client.bindAccount(extra.signal) : null;
+        const service = bound?.client ?? client;
+        const id = await resolveScanId(service, args.scan_id, extra.signal);
+        const scan = await service.getScan(id, { signal: extra.signal });
+        const waitId = jobWaitId({ kind: "scan", id });
+        if (scan.status !== "awaiting_approval") {
+          throw new ToolError("not_awaiting_approval", `The scan is not waiting for a decision on a revised estimate (status ${scan.status}).`, null, { scan_id: id, wait_id: waitId });
+        }
+        const queuedNext = `Call secstant_wait with wait_id ${waitId} to learn what became of the answer, and again while it returns running. ${ACCEPT_DELAY}`;
+        if (!scanHeld(scan)) {
+          return { answer: "not_sent", wait_id: waitId, ...scanResult(scan), next: `An answer is already queued. It may not be this one. ${queuedNext}` };
+        }
+        if (bound) {
+          const presented = await presentHeld(service, scan, bound.account.company, extra.signal);
+          const refusal = acceptRefusal(presented);
+          if (refusal) return { answer: "not_sent", reason: refusal, wait_id: waitId, ...scanResult(scan, {}, presented) };
+          if (args.revised_amount === undefined) {
+            throw new ToolError("revised_amount_required", "accept needs revised_amount: the `revised` number of the scan's requote that the user agreed to. Nothing was sent.", null, {
+              scan_id: id,
+              requote: presented,
+            });
+          }
+          if (!sameAmount(args.revised_amount, presented)) {
+            throw new ToolError("revised_amount_mismatch", "revised_amount is not the scan's current revised estimate. Nothing was sent. Show the user the prices of `requote` and ask again.", null, {
+              scan_id: id,
+              requote: presented,
+            });
+          }
+        }
+        extra.signal.throwIfAborted();
+        // No signal: a cancellation after dispatch would leave the outcome unknown.
+        const sent = await sendRequoteAnswer(service, id, args.answer);
+        if (sent.outcome === "queued") {
+          return { answer: "queued", wait_id: waitId, ...scanResult(sent.scan), next: queuedNext };
+        }
+        const result = scanResult(sent.scan, {}, await heldRequote(service, sent.scan, extra.signal));
+        if (sent.outcome === "refused") return { answer: "not_sent", reason: sent.reason, wait_id: waitId, ...result };
+        const next = scanHeld(sent.scan)
+          ? "No answer is queued: it was not recorded, or the service dropped it. It is safe to call secstant_scan_requote again."
+          : sent.scan.status === "awaiting_approval"
+            ? `An answer is queued. It could not be confirmed as this one. ${queuedNext}`
+            : sent.scan.status === "failed" || sent.scan.status === "completed"
+              ? "The scan is no longer waiting for a decision. Tell the user how it ended."
+              : `The user's answer was not confirmed and the scan is running, so it may be charged. Tell the user, then call secstant_wait with wait_id ${waitId}.`;
+        return { answer: "unconfirmed", reason: sent.reason, wait_id: waitId, ...result, next };
       }),
   );
 
   server.registerTool(
     "secstant_wait",
     {
-      description: `Block until the scan or estimate behind a wait_id (scan:<id> or estimate:<id>) ends or timeout_seconds (default ${DEFAULT_WAIT_SECONDS}) passes. On timeout after ID resolution it returns status running and the full wait_id to pass again. When retry_after_seconds is present, wait at least that long before resuming. If a prefix lookup times out, retry with the full ID or a longer timeout. The service is polled every 15 seconds. An estimate typically takes 1200 seconds, a scan at least 1800.`,
+      description: `Block until the scan or estimate behind a wait_id (scan:<id> or estimate:<id>) ends, a scan is paused for a decision on its revised estimate (status awaiting_approval), or timeout_seconds (default ${DEFAULT_WAIT_SECONDS}) passes. On timeout after ID resolution it returns status running and the full wait_id to pass again. When retry_after_seconds is present, wait at least that long before resuming. If a prefix lookup times out, retry with the full ID or a longer timeout. The service is polled every 15 seconds. An estimate typically takes 1200 seconds, a scan at least 1800.`,
       inputSchema: {
         wait_id: z.string().min(1).describe("scan:<id> or estimate:<id>, with a full ID or a unique prefix from recent history"),
         timeout_seconds: z.number().int().min(1).max(MAX_WAIT_SECONDS).optional().describe(`Wait limit in seconds (default ${DEFAULT_WAIT_SECONDS})`),

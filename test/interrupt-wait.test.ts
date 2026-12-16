@@ -6,7 +6,7 @@ import { fixtureCli } from "./fixtures/cli";
 
 for (const phase of ["required estimate", "scan submission", "scan status", "scan cost lookup", "cost lookup without --wait"] as const) {
   const kind = phase === "required estimate" ? "estimate" : "scan";
-  test.skipIf(process.platform === "win32")(`Ctrl-C during ${phase} prints one recovery command`, async () => {
+  test(`Ctrl-C during ${phase} prints one recovery command`, async () => {
     const costLookup = phase === "scan cost lookup" || phase === "cost lookup without --wait";
     const id = (kind === "scan" ? "scan_" : "est_") + "11111111-2222-3333-4444-555555555555";
     const home = mkdtempSync(join(tmpdir(), "secstant-wait-"));
@@ -99,7 +99,7 @@ for (const phase of ["required estimate", "scan submission", "scan status", "sca
   });
 }
 
-test.skipIf(process.platform === "win32")("printed scan commands follow the same job on its service", async () => {
+test("printed scan commands follow the same job on its service", async () => {
   const id = "scan_11111111-2222-3333-4444-555555555555";
   const home = mkdtempSync(join(tmpdir(), "secstant-scan-hints-"));
   const { run, runPrinted } = fixtureCli(home, { timeout: 25_000 });
@@ -195,7 +195,7 @@ test.skipIf(process.platform === "win32")("printed scan commands follow the same
   }
 }, 30_000);
 
-test.skipIf(process.platform === "win32")("both pending-findings errors print a working wait command on the selected service", async () => {
+test("both pending-findings errors print a working wait command on the selected service", async () => {
   const home = mkdtempSync(join(tmpdir(), "secstant-pending-findings-"));
   const { run, runPrinted } = fixtureCli(home, { timeout: 25_000 });
   const reads = new Map<string, number>();
@@ -234,7 +234,7 @@ test.skipIf(process.platform === "win32")("both pending-findings errors print a 
 }, 30_000);
 
 for (const [kind, reference] of [["scan", "12345678"], ["estimate", "12345678"], ["estimate", ""]] as const) {
-  test.skipIf(process.platform === "win32")(`Ctrl-C during ${kind} ${reference ? "prefix" : "latest"} lookup prints a working resume command`, async () => {
+  test(`Ctrl-C during ${kind} ${reference ? "prefix" : "latest"} lookup prints a working resume command`, async () => {
     const prefix = "12345678";
     const id = (kind === "scan" ? "scan_" : "est_") + prefix + "-2222-3333-4444-555555555555";
     const home = mkdtempSync(join(tmpdir(), "secstant-history-wait-"));
@@ -281,7 +281,7 @@ for (const [kind, reference] of [["scan", "12345678"], ["estimate", "12345678"],
 }
 
 for (const source of ["estimate create", "estimate show"]) {
-  test.skipIf(process.platform === "win32")(`the paid command printed by ${source} keeps its quote after local history changes`, async () => {
+  test(`the paid command printed by ${source} keeps its quote after local history changes`, async () => {
     const home = mkdtempSync(join(tmpdir(), "secstant-quote-"));
     // The limit only stops a hung command. On a busy machine, start-up alone has taken close to 4 seconds.
     const { run, runPrinted } = fixtureCli(home, { timeout: 15_000 });
@@ -353,7 +353,7 @@ for (const source of ["estimate create", "estimate show"]) {
   }, 30_000);
 }
 
-test.skipIf(process.platform === "win32")("upgraded and current cached quotes bind both forms of scan start to the quote owner", async () => {
+test("upgraded and current cached quotes bind both forms of scan start to the quote owner", async () => {
   const home = mkdtempSync(join(tmpdir(), "secstant-quote-owner-"));
   // The limit only stops a hung command. On a busy machine, start-up alone has taken close to 4 seconds.
   const { run, runPrinted } = fixtureCli(home, { timeout: 15_000 });
@@ -418,7 +418,7 @@ test.skipIf(process.platform === "win32")("upgraded and current cached quotes bi
   }
 }, 30_000);
 
-test.skipIf(process.platform === "win32")("pending and show commands recover the same quoted scan after a lost receipt", async () => {
+test("pending and show commands recover the same quoted scan after a lost receipt", async () => {
   const home = mkdtempSync(join(tmpdir(), "secstant-quote-retry-"));
   const { run, runPrinted } = fixtureCli(home);
   const estimateId = "est_aaaaaaaa-1111-2222-3333-444444444444";
@@ -465,7 +465,7 @@ test.skipIf(process.platform === "win32")("pending and show commands recover the
   }
 });
 
-test.skipIf(process.platform === "win32")("the printed cancel command clears the estimate on its original service", async () => {
+test("the printed cancel command clears the estimate on its original service", async () => {
   const home = mkdtempSync(join(tmpdir(), "secstant-cancel-service-"));
   const { run, runPrinted } = fixtureCli(home);
   const id = "est_aaaaaaaa-1111-2222-3333-444444444444";
